@@ -1,0 +1,358 @@
+package com.gurukripa.photostudio;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.MediaStore;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.*;
+import com.google.zxing.*;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.common.HybridBinarizer;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class MainActivity extends Activity {
+    private static final int PICK=1, PHOTO=2, SCAN=3, EXPORT=4;
+    private final ExecutorService io=Executors.newSingleThreadExecutor();
+    private DraftStore store; private SecureSettings settings;
+    private File current, capture; private JSONObject state; private Bitmap original; private EditorView editor;
+    private final ArrayList<String> history=new ArrayList<>(); private int historyIndex=-1;
+    private TextView status; private EditText designField; private LinearLayout content;
+    private AlertDialog priceEditorDialog;
+    private AlertDialog overlayEditorDialog;
+    private volatile int screenVersion;
+    private int dp(float value) { return (int)(value*getResources().getDisplayMetrics().density+0.5f); }
+
+    @Override public void onCreate(Bundle saved) {
+        super.onCreate(saved); store=new DraftStore(this); settings=new SecureSettings(this);
+        if(saved!=null) { String pending=saved.getString("capture"); if(pending!=null) capture=new File(getCacheDir(),"camera/"+pending); }
+        home();
+    }
+    @Override public void onSaveInstanceState(Bundle out) { if(capture!=null) out.putString("capture",capture.getName()); super.onSaveInstanceState(out); }
+    @Override public void onDestroy() { screenVersion++; io.shutdown(); super.onDestroy(); }
+    private void page(String title,String subtitle) {
+        screenVersion++; LinearLayout frame=new LinearLayout(this); frame.setOrientation(LinearLayout.VERTICAL); frame.setBackgroundColor(Color.rgb(250,248,244));
+        TextView header=new TextView(this); header.setText(title); header.setTextColor(Color.rgb(63,45,30)); header.setTextSize(24); header.setTypeface(null,1); header.setPadding(dp(20),dp(18),dp(20),dp(4)); frame.addView(header);
+        TextView sub=new TextView(this); sub.setText(subtitle); sub.setTextSize(14); sub.setTextColor(Color.DKGRAY); sub.setPadding(dp(20),0,dp(20),dp(10)); frame.addView(sub);
+        ScrollView scroll=new ScrollView(this); content=new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL); content.setPadding(dp(16),dp(4),dp(16),dp(24)); scroll.addView(content); frame.addView(scroll,new LinearLayout.LayoutParams(-1,0,1)); setContentView(frame);
+    }
+    private Button button(String label,Runnable action) { Button b=new Button(this); b.setText(label); b.setAllCaps(false); b.setOnClickListener(v->action.run()); return b; }
+    private void addButton(String label,Runnable action) { content.addView(button(label,action),new LinearLayout.LayoutParams(-1,dp(52))); }
+    private TextView text(String value) { TextView t=new TextView(this); t.setText(value); t.setTextColor(Color.DKGRAY); t.setTextSize(14); t.setPadding(0,dp(8),0,dp(8)); return t; }
+    private EditText field(String hint,String value) { EditText e=new EditText(this); e.setSingleLine(true); e.setHint(hint); e.setText(value); return e; }
+    private LinearLayout row() { LinearLayout r=new LinearLayout(this); r.setOrientation(LinearLayout.HORIZONTAL); return r; }
+    private void small(LinearLayout r,String label,Runnable action) { r.addView(button(label,action),new LinearLayout.LayoutParams(0,dp(48),1)); }
+    private void message(String title,String message) { new AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("OK",null).show(); }
+    private void toast(String value) { Toast.makeText(this,value,Toast.LENGTH_LONG).show(); }
+
+    private void home() {
+        page("Gurukripa Photo Studio","Photograph, edit and organize jewellery images.");
+        addButton("Take a photo",()->capture(PHOTO));
+        addButton("Choose a photo",()->{ Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"); startActivityForResult(i,PICK); });
+        addButton("Local drafts",this::drafts);
+        addButton("Server gallery",()->gallery("",false,0));
+        addButton("Server setup",this::serverSettings);
+        content.addView(text("Original photos stay in private local drafts. Price tags are snapshots and do not update billing prices."));
+    }
+    private void capture(int request) {
+        try {
+            File camera=new File(getCacheDir(),"camera"); if(!camera.exists()&&!camera.mkdirs()) throw new Exception("Cannot open camera storage.");
+            capture=new File(camera,UUID.randomUUID()+".jpg"); if(!capture.createNewFile()) throw new Exception("Cannot create camera file.");
+            Uri uri=new Uri.Builder().scheme("content").authority(getPackageName()+".camera").appendPath(capture.getName()).build();
+            Intent intent=new Intent(MediaStore.ACTION_IMAGE_CAPTURE); intent.putExtra(MediaStore.EXTRA_OUTPUT,uri);
+            intent.setClipData(ClipData.newRawUri("photo",uri)); intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            startActivityForResult(intent,request);
+        } catch(Exception e) { message("Camera unavailable", "Could not open the camera: "+e.getMessage()); }
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data) {
+        super.onActivityResult(request,result,data); if(result!=RESULT_OK) return;
+        if(request==EXPORT) {
+            if(data==null||data.getData()==null||editor==null) { message("Export unavailable","Open the draft and try again."); return; }
+            try {
+                Bitmap image=editor.export(); byte[] bytes;
+                try { bytes=DraftStore.jpeg(image); } finally { image.recycle(); }
+                try(java.io.OutputStream out=getContentResolver().openOutputStream(data.getData())) {
+                    if(out==null)throw new Exception("Cannot write the chosen file."); out.write(bytes);
+                }
+                toast("Edited photo saved without camera metadata.");
+            } catch(Exception e) { message("Export failed",e.getMessage()); }
+            return;
+        }
+        if(request==SCAN) { scanCapture(); return; }
+        Uri source=request==PICK && data!=null?data.getData():capture==null?null:Uri.fromFile(capture);
+        if(source==null) { message("Photo unavailable","No image was returned."); return; }
+        try {
+            if(request==PHOTO) {
+                source=new Uri.Builder().scheme("content").authority(getPackageName()+".camera").appendPath(capture.getName()).build();
+            }
+            File dir=store.importPhoto(source); if(request==PHOTO && capture!=null) capture.delete(); openDraft(dir);
+        } catch(Exception e) { message("Could not import photo",e.getMessage()); }
+    }
+    private void scanCapture() {
+        if(capture==null) { message("Scan failed","No camera image was returned."); return; }
+        try {
+            BitmapFactory.Options opts=new BitmapFactory.Options(); opts.inSampleSize=2; Bitmap b=BitmapFactory.decodeFile(capture.getPath(),opts);
+            if(b==null) throw new Exception("Could not read camera image.");
+            int[] pixels=new int[b.getWidth()*b.getHeight()]; b.getPixels(pixels,0,b.getWidth(),0,0,b.getWidth(),b.getHeight());
+            RGBLuminanceSource source=new RGBLuminanceSource(b.getWidth(),b.getHeight(),pixels);
+            HashMap<DecodeHintType,Object> hints=new HashMap<>(); hints.put(DecodeHintType.TRY_HARDER,true);
+            String value=new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(source)),hints).getText(); b.recycle(); capture.delete();
+            String prefix=state==null?"":state.optString("qrPrefix","");
+            if(!prefix.isEmpty() && value.startsWith(prefix)) value=value.substring(prefix.length());
+            if(designField!=null) designField.setText(DesignRules.validate(value)); else message("Scanned code",value);
+        } catch(Exception e) { message("Code not recognized","Try again with a clear, well-lit photo, or enter the Design ID manually."); }
+    }
+
+    private void drafts() {
+        page("Local drafts","Drafts remain on this phone until you remove the app.");
+        File[] all=store.drafts(); java.util.Arrays.sort(all,(a,b)->Long.compare(b.lastModified(),a.lastModified()));
+        if(all.length==0) content.addView(text("No drafts yet. Take or choose a photo to begin."));
+        for(File dir:all) {
+            try { JSONObject s=store.load(dir); String id=s.optString("design",""); String label=(id.isEmpty()?"No Design ID":id)+" • "+s.optString("status","LOCAL ONLY"); addButton(label,()->openDraft(dir)); }
+            catch(Exception e) { content.addView(text("A draft could not be read. Its files have been kept.")); }
+        }
+        addButton("Back",this::home);
+    }
+    private void openDraft(File dir) {
+        try {
+            if(original!=null&&!original.isRecycled()) original.recycle();
+            current=dir; state=store.load(dir); original=store.loadBitmap(dir); if(original==null) throw new Exception("Original image is missing or unreadable.");
+            if("UPLOADING".equals(state.optString("status"))) { state.put("status","UNCERTAIN — check gallery before retry"); store.save(current,state); }
+            history.clear(); history.add(state.toString()); historyIndex=0; showEditor();
+        } catch(Exception e) { message("Cannot open draft",e.getMessage()); }
+    }
+    private void saveState() { try { store.save(current,state); if(status!=null) status.setText("Draft: "+state.optString("status","LOCAL ONLY")); } catch(Exception e) { message("Draft not saved","Keep the app open and check phone storage. "+e.getMessage()); } }
+    private void markEdited() throws Exception {
+        state.put("editRevision",UUID.randomUUID().toString());
+        String status=state.optString("status","LOCAL ONLY");
+        if(status.startsWith("UPLOADED") || status.startsWith("LOCAL CHANGES")) state.put("status","LOCAL CHANGES — previous upload exists");
+    }
+    private void checkpoint() {
+        try { String now=state.toString(); if(historyIndex>=0 && history.get(historyIndex).equals(now)) { saveState(); return; }
+            markEdited(); now=state.toString();
+            while(history.size()>historyIndex+1) history.remove(history.size()-1); history.add(now); if(history.size()>50) history.remove(0); historyIndex=history.size()-1; saveState();
+        } catch(Exception e) { message("Draft not saved",e.getMessage()); }
+    }
+    private void put(String key,Object value) { try { state.put(key,value); editor.invalidate(); checkpoint(); } catch(Exception e) { message("Could not update",e.getMessage()); } }
+    private void undo(int direction) {
+        int target=historyIndex+direction; if(target<0||target>=history.size()) { toast("Nothing to "+(direction<0?"undo":"redo")); return; }
+        try { String uploadStatus=state.optString("status","LOCAL ONLY"); String originalId=state.optString("originalRecordId",""); String editedId=state.optString("editedRecordId","");
+            historyIndex=target; state=new JSONObject(history.get(target)); state.put("status",uploadStatus);
+            if(!originalId.isEmpty())state.put("originalRecordId",originalId); if(!editedId.isEmpty())state.put("editedRecordId",editedId);
+            markEdited(); saveState(); showEditor(); } catch(Exception e) { message("Could not restore edit",e.getMessage()); }
+    }
+
+    private void showEditor() {
+        page("Edit photo","Drag the selected overlay. Pinch with two fingers to resize and rotate.");
+        status=text("Draft: "+state.optString("status","LOCAL ONLY")); content.addView(status);
+        designField=field("Design ID (optional; leading zeroes kept)",state.optString("design","")); content.addView(designField);
+        designField.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s,int start,int count,int after) { }
+            public void onTextChanged(CharSequence s,int start,int before,int count) { try { state.put("design",s.toString()); markEdited(); if(editor!=null) editor.invalidate(); saveState(); } catch(Exception ignored) { } }
+            public void afterTextChanged(Editable e) { }
+        });
+        LinearLayout idActions=row(); small(idActions,"Scan code",()->capture(SCAN)); small(idActions,"Propose ID",()->{
+            String proposal="GJ-"+UUID.randomUUID().toString().substring(0,8).toUpperCase(java.util.Locale.ROOT);
+            new AlertDialog.Builder(this).setTitle("Proposed Design ID").setMessage(proposal+"\n\nNot verified as unique and not created in inventory.")
+                    .setPositiveButton("Use proposal",(d,w)->designField.setText(proposal)).setNegativeButton("Cancel",null).show();
+        }); content.addView(idActions);
+        editor=new EditorView(this,original,state,this::checkpoint); content.addView(editor,new LinearLayout.LayoutParams(-1,dp(320)));
+        content.addView(text("Selected layer: use the buttons below, then drag or pinch on the image."));
+        LinearLayout layers=row(); small(layers,"Price",()->{editor.active="price";priceDialog();}); small(layers,"QR",()->{editor.active="qr";qrDialog();}); small(layers,"Text",()->{editor.active="text";textDialog("Text overlay","caption");}); content.addView(layers);
+        LinearLayout edits=row(); small(edits,"Price style",this::priceDialog); small(edits,"Text",()->textDialog("Text overlay","caption")); small(edits,"QR setup",this::qrDialog); content.addView(edits);
+        LinearLayout extras=row(); small(extras,"Tag templates",this::templates); small(extras,"Test QR",this::testQr); content.addView(extras);
+        LinearLayout transforms=row(); small(transforms,"Rotate",()->{ try { state.put("rotation",(state.optInt("rotation",0)+90)%360); editor.rebuild(); checkpoint(); } catch(Exception ignored) { } });
+        small(transforms,"Flip",()->{ try { state.put("flip",!state.optBoolean("flip",false)); editor.rebuild(); checkpoint(); } catch(Exception ignored) { } });
+        small(transforms,"Crop",()->new AlertDialog.Builder(this).setTitle("Center crop").setItems(new String[]{"Original","Square 1:1","Portrait 4:5"},(d,i)->{ try { state.put("crop",i==0?0:i==1?1:0.8); editor.rebuild(); checkpoint(); } catch(Exception ignored) { } }).show()); content.addView(transforms);
+        LinearLayout undoRow=row(); small(undoRow,"Undo",()->undo(-1)); small(undoRow,"Redo",()->undo(1)); small(undoRow,"Before / after",()->{editor.before=!editor.before;editor.invalidate();}); content.addView(undoRow);
+        addButton("Reset edits",()->new AlertDialog.Builder(this).setTitle("Reset edits?").setMessage("The original photo and Design ID will be kept.").setPositiveButton("Reset",(d,w)->{
+            try { String id=state.optString("design",""); String st=state.optString("status","LOCAL ONLY"); state=new JSONObject().put("design",id).put("status",st); checkpoint(); showEditor(); } catch(Exception e) { message("Reset failed",e.getMessage()); }
+        }).setNegativeButton("Cancel",null).show());
+        slider("Brightness","brightness",-0.5,0.5,0); slider("Contrast","contrast",0,2,1); slider("Saturation","saturation",0,2,1); slider("Warmth","warmth",-1,1,0);
+        content.addView(text("Price on an exported photo is a snapshot and does not update your billing price."));
+        addButton("Save edited image to phone",()->{ Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/jpeg"); i.putExtra(Intent.EXTRA_TITLE,"gurukripa-photo.jpg"); startActivityForResult(i,EXPORT); });
+        addButton("Upload edited image",()->upload(false)); addButton("Upload original view (sanitized JPEG)",()->upload(true));
+        content.addView(text("Original and edited uploads are separate server records. Draft edits and overlays are stored on this phone."));
+        addButton("Back to drafts",this::drafts);
+    }
+    private void slider(String label,String key,double min,double max,double defaultValue) {
+        TextView title=text(label); content.addView(title); SeekBar bar=new SeekBar(this); bar.setMax(200);
+        bar.setProgress((int)Math.max(0,Math.min(200,(state.optDouble(key,defaultValue)-min)/(max-min)*200))); content.addView(bar);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s,int progress,boolean fromUser) { if(fromUser) try { state.put(key,min+(max-min)*progress/200.0); editor.invalidate(); } catch(Exception ignored) { } }
+            public void onStartTrackingTouch(SeekBar s) { }
+            public void onStopTrackingTouch(SeekBar s) { checkpoint(); }
+        });
+    }
+    private void textDialog(String title,String key) {
+        if (overlayEditorDialog != null && overlayEditorDialog.isShowing()) return;
+        EditText input=field(title,state.optString(key,""));
+        overlayEditorDialog = new AlertDialog.Builder(this).setTitle(title).setView(input).setPositiveButton("Apply",(d,w)->{ editor.active="text"; put(key,input.getText().toString()); })
+                .setNeutralButton("Remove",(d,w)->put(key,"")) .setNegativeButton("Cancel",null).create();
+        overlayEditorDialog.setOnDismissListener(dialog -> overlayEditorDialog = null);
+        overlayEditorDialog.show();
+    }
+    private void priceDialog() {
+        if (priceEditorDialog != null && priceEditorDialog.isShowing()) return;
+        LinearLayout form=new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(16),0,dp(16),0);
+        EditText value=field("Price, for example ₹ 1,250",state.optString("price",""));
+        value.setSingleLine(false);
+        value.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        value.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_ENTER_ACTION);
+        value.setMinLines(2); value.setMaxLines(4); value.setHorizontallyScrolling(false);
+        form.addView(value);
+        Spinner font=new Spinner(this); String[] fonts={"sans","serif","monospace"}; font.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,fonts));
+        int fontIndex=java.util.Arrays.asList(fonts).indexOf(state.optString("font","sans")); font.setSelection(Math.max(0,fontIndex)); form.addView(text("Font")); form.addView(font);
+        Spinner textColor=new Spinner(this); String[] colorNames={"Black text","White text","Gold text"}; int[] colors={Color.BLACK,Color.WHITE,Color.rgb(145,96,14)};
+        textColor.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,colorNames)); for(int i=0;i<colors.length;i++) if(colors[i]==state.optInt("priceColor",Color.BLACK)) textColor.setSelection(i); form.addView(textColor);
+        Spinner background=new Spinner(this); String[] backgrounds={"White background","Black background","Gold background"}; int[] bg={Color.WHITE,Color.BLACK,Color.rgb(218,180,92)};
+        background.setAdapter(new ArrayAdapter<>(this,android.R.layout.simple_spinner_dropdown_item,backgrounds)); for(int i=0;i<bg.length;i++) if(bg[i]==state.optInt("priceBg",Color.WHITE)) background.setSelection(i); form.addView(background);
+        form.addView(text("Background opacity")); SeekBar alpha=new SeekBar(this); alpha.setMax(255); alpha.setProgress(state.optInt("priceAlpha",220)); form.addView(alpha);
+        priceEditorDialog = new AlertDialog.Builder(this).setTitle("Price tag").setView(form).setPositiveButton("Apply",(d,w)->{
+            try { state.put("price",value.getText().toString()); state.put("font",fonts[font.getSelectedItemPosition()]); state.put("priceColor",colors[textColor.getSelectedItemPosition()]); state.put("priceBg",bg[background.getSelectedItemPosition()]); state.put("priceAlpha",alpha.getProgress()); editor.active="price"; editor.invalidate(); checkpoint(); }
+            catch(Exception e) { message("Could not update price tag",e.getMessage()); }
+        }).setNeutralButton("Remove",(d,w)->put("price","")).setNegativeButton("Cancel",null).create();
+        priceEditorDialog.setOnDismissListener(dialog -> priceEditorDialog = null);
+        priceEditorDialog.show();
+    }
+    private void qrDialog() {
+        if (overlayEditorDialog != null && overlayEditorDialog.isShowing()) return;
+        LinearLayout form=new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(16),0,dp(16),0);
+        form.addView(text("QR contains only the optional identifier prefix and Design ID. Verify it with your actual scanner before production."));
+        EditText prefix=field("Optional item-identifier prefix",state.optString("qrPrefix","")); form.addView(prefix);
+        overlayEditorDialog = new AlertDialog.Builder(this).setTitle("QR code").setView(form).setPositiveButton("Show",(d,w)->{
+            try { String id=DesignRules.validate(designField.getText().toString()); DesignRules.qrContent(id,prefix.getText().toString()); state.put("design",id); state.put("qrPrefix",prefix.getText().toString()); state.put("showQr",true); editor.active="qr"; editor.invalidate(); checkpoint(); }
+            catch(Exception e) { message("Cannot create QR",e.getMessage()); }
+        }).setNeutralButton("Remove",(d,w)->put("showQr",false)).setNegativeButton("Cancel",null).create();
+        overlayEditorDialog.setOnDismissListener(dialog -> overlayEditorDialog = null);
+        overlayEditorDialog.show();
+    }
+    private void templates() {
+        new AlertDialog.Builder(this).setTitle("Price-tag template").setItems(new String[]{"Light • bottom","Dark • top","Gold • bottom"},(d,index)->{
+            try { state.put("priceBg",index==0?Color.WHITE:index==1?Color.BLACK:Color.rgb(218,180,92));
+                state.put("priceColor",index==1?Color.WHITE:Color.BLACK); state.put("priceAlpha",230);
+                state.put("priceX",0.5); state.put("priceY",index==1?0.15:0.85); editor.active="price"; editor.invalidate(); checkpoint(); }
+            catch(Exception e) { message("Template error",e.getMessage()); }
+        }).show();
+    }
+    private void testQr() {
+        try {
+            String value=DesignRules.qrContent(designField.getText().toString(),state.optString("qrPrefix",""));
+            HashMap<EncodeHintType,Object> hints=new HashMap<>(); hints.put(EncodeHintType.MARGIN,4); hints.put(EncodeHintType.CHARACTER_SET,"UTF-8");
+            BitMatrix bits=new MultiFormatWriter().encode(value,BarcodeFormat.QR_CODE,256,256,hints);
+            int[] pixels=new int[256*256]; for(int y=0;y<256;y++) for(int x=0;x<256;x++) pixels[y*256+x]=bits.get(x,y)?Color.BLACK:Color.WHITE;
+            String decoded=new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(256,256,pixels)))).getText();
+            if(!value.equals(decoded)) throw new Exception("Decoded content differs.");
+            message("QR test passed","The generated code decodes to: "+decoded+"\n\nAlso test the final exported image and physical tag with your scanner.");
+        } catch(Exception e) { message("QR test failed",e.getMessage()); }
+    }
+
+    private PhotoApi api() throws Exception { return new PhotoApi(settings.url(),settings.token()); }
+    private void serverSettings() {
+        page("Server setup","Use the HTTPS address and token configured on your photo server.");
+        EditText url=field("https://server-name:3847",settings.url()); content.addView(url);
+        EditText token=field("API token (leave blank to keep current token)",""); token.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD); content.addView(token);
+        addButton("Save settings",()->{
+            try { String t=token.getText().toString(); if(t.isEmpty()) t=settings.token(); settings.save(url.getText().toString().trim(),t); token.setText(""); toast("Server settings saved securely."); }
+            catch(Exception e) { message("Settings not saved",e.getMessage()); }
+        });
+        addButton("Test saved connection",()->{ final int version=screenVersion; io.execute(()->{
+            try { api().list("",0); runOnUiThread(()->{if(version==screenVersion) message("Connected","The photo server accepted the connection.");}); }
+            catch(Exception e) { runOnUiThread(()->{if(version==screenVersion) message("Connection failed","Check the HTTPS address, trusted certificate, network and token. "+safeError(e));}); }
+        }); });
+        content.addView(text("HTTPS certificate verification is required. The token is encrypted with Android Keystore and is not included in app backups."));
+        addButton("Back",this::home);
+    }
+    private String safeError(Exception e) { return e instanceof java.net.SocketTimeoutException?"Connection timed out.":e instanceof java.net.UnknownHostException?"Server address was not found.":e instanceof javax.net.ssl.SSLException?"Certificate could not be verified.":e instanceof IllegalArgumentException?e.getMessage():e instanceof java.io.IOException && e.getMessage()!=null && e.getMessage().startsWith("Server returned HTTP ")?e.getMessage():"Please check the server and try again."; }
+
+    private void upload(boolean raw) {
+        try {
+            DesignRules.validate(designField.getText().toString());
+            if(state.optString("status","").startsWith("UNCERTAIN") || state.optString("status","").equals("UPLOADING")) {
+                new AlertDialog.Builder(this).setTitle("Check before retrying")
+                        .setMessage("The previous upload may have reached the server. Check the server gallery first; retrying can create a duplicate.")
+                        .setPositiveButton("Upload anyway",(d,w)->startUpload(raw)).setNegativeButton("Cancel",null).show();
+            } else startUpload(raw);
+        } catch(Exception e) { message("Cannot upload",e.getMessage()); }
+    }
+    private void startUpload(boolean raw) {
+        final File target=current; final String design; final String revision;
+        final byte[] bytes;
+        try {
+            design=DesignRules.validate(designField.getText().toString());
+            revision=state.optString("editRevision","");
+            Bitmap export=raw?original:editor.export();
+            try { bytes=DraftStore.jpeg(export); } finally { if(!raw) export.recycle(); }
+            state.put("status","UPLOADING"); store.save(current,state); status.setText("Draft: UPLOADING");
+        } catch(Exception e) { message("Cannot prepare upload",e.getMessage()); return; }
+        io.execute(()->{
+            try {
+                JSONObject result=api().upload(bytes,design);
+                runOnUiThread(()->{ try { boolean active=target.equals(current)&&!isDestroyed(); JSONObject saved=active?state:store.load(target); boolean changed=!revision.equals(saved.optString("editRevision","")); saved.put("status",changed?"LOCAL CHANGES — previous upload exists":"UPLOADED — "+(raw?"original":"edited")+" record"); saved.put(raw?"originalRecordId":"editedRecordId",result.getString("id")); store.save(target,saved); if(active&&status!=null) status.setText("Draft: "+saved.optString("status")); if(!isDestroyed())toast("Uploaded as a separate server record."); } catch(Exception e) { if(!isDestroyed())message("Upload saved; draft update failed","The server accepted the photo. Check the gallery before retrying."); } });
+            } catch(Exception error) {
+                runOnUiThread(()->{ try { boolean active=target.equals(current)&&!isDestroyed(); JSONObject saved=active?state:store.load(target); saved.put("status","UNCERTAIN — check gallery before retry"); store.save(target,saved); if(active&&status!=null) status.setText("Draft: "+saved.optString("status")); } catch(Exception ignored) { }
+                    if(!isDestroyed())message("Upload not confirmed","The photo may have reached the server. Check the gallery before retrying to avoid a duplicate. "+safeError(error)); });
+            }
+        });
+    }
+
+    private void gallery(String search,boolean unlinked,int offset) {
+        page("Server gallery","Images are loaded from the configured photo server.");
+        EditText query=field("Exact Design ID",search); content.addView(query);
+        LinearLayout filters=row(); small(filters,"Search",()->gallery(query.getText().toString().trim(),false,0)); small(filters,"Unlinked",()->gallery("",true,0)); small(filters,"All",()->gallery("",false,0)); content.addView(filters);
+        TextView note=text(unlinked?"Showing unlinked photos from this page of 100 results.":"Page starts at "+offset+". Tap an item to preview or change its Design ID."); content.addView(note);
+        LinearLayout results=new LinearLayout(this); results.setOrientation(LinearLayout.VERTICAL); content.addView(results);
+        LinearLayout nav=row(); small(nav,"Previous",()->gallery(search,unlinked,Math.max(0,offset-100))); small(nav,"Next",()->gallery(search,unlinked,offset+100)); content.addView(nav);
+        addButton("Back",this::home); final int version=screenVersion;
+        io.execute(()->{
+            try { JSONArray photos=api().list(search,offset);
+                runOnUiThread(()->{
+                    if(version!=screenVersion)return; int count=0;
+                    for(int i=0;i<photos.length();i++) {
+                        JSONObject p=photos.optJSONObject(i); if(p==null)continue;
+                        String id=p.optString("id",""); String design=p.isNull("designId")?"":p.optString("designId","");
+                        if(unlinked&&!design.isEmpty())continue; count++;
+                        LinearLayout card=row(); card.setGravity(Gravity.CENTER_VERTICAL); ImageView thumbnail=new ImageView(this); thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                        card.addView(thumbnail,new LinearLayout.LayoutParams(dp(72),dp(72)));
+                        Button details=button((design.isEmpty()?"No Design ID":design)+"\nTap for photo details",()->photoDetails(id,design));
+                        card.addView(details,new LinearLayout.LayoutParams(0,dp(72),1)); results.addView(card);
+                        io.execute(()->{ try { if(version!=screenVersion)return; byte[] bytes=api().image(id,true); Bitmap b=BitmapFactory.decodeByteArray(bytes,0,bytes.length); runOnUiThread(()->{if(version==screenVersion) thumbnail.setImageBitmap(b);}); } catch(Exception ignored) { } });
+                    }
+                    if(count==0) results.addView(text("No matching photos on this page."));
+                });
+            } catch(Exception e) { runOnUiThread(()->{if(version==screenVersion) message("Gallery unavailable",safeError(e));}); }
+        });
+    }
+    private void photoDetails(String id,String design) {
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(16),0,dp(16),0);
+        ImageView preview=new ImageView(this); preview.setAdjustViewBounds(true); box.addView(preview,new LinearLayout.LayoutParams(-1,dp(260)));
+        EditText value=field("Design ID (blank unlinks)",design); box.addView(value);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Photo details").setView(box).setPositiveButton("Save Design ID",(d,w)->{
+            final String selected; try { selected=DesignRules.validate(value.getText().toString()); } catch(Exception e) { message("Invalid Design ID",e.getMessage()); return; }
+            io.execute(()->{try {api().assign(id,selected);runOnUiThread(()->toast("Photo association updated."));} catch(Exception e){runOnUiThread(()->message("Could not update",safeError(e)));}});
+        }).setNegativeButton("Close",null).create(); dialog.show();
+        io.execute(()->{ try { byte[] bytes=api().image(id,false); BitmapFactory.Options bounds=new BitmapFactory.Options(); bounds.inJustDecodeBounds=true; BitmapFactory.decodeByteArray(bytes,0,bytes.length,bounds);
+            BitmapFactory.Options options=new BitmapFactory.Options(); options.inSampleSize=1; while(bounds.outWidth/options.inSampleSize>2048||bounds.outHeight/options.inSampleSize>2048) options.inSampleSize*=2;
+            Bitmap b=BitmapFactory.decodeByteArray(bytes,0,bytes.length,options); runOnUiThread(()->{if(dialog.isShowing())preview.setImageBitmap(b);});
+        } catch(Exception e) {runOnUiThread(()->{if(dialog.isShowing())toast("Original photo could not be loaded.");});} });
+    }
+    @Override public void onBackPressed() { home(); }
+}

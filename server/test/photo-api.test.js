@@ -1,0 +1,96 @@
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import sharp from 'sharp';
+import { createPhotoApp } from '../src/app.js';
+
+const token = 'test-token-0123456789-abcdefghijklmnopqrstuvwxyz';
+let directory, state, server, base;
+
+async function start() {
+  state = await createPhotoApp({ storageDir: directory, token });
+  server = state.app.listen(0, '127.0.0.1');
+  await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
+  base = `http://127.0.0.1:${server.address().port}`;
+}
+async function stop() {
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  state.close();
+}
+function request(route, options = {}) {
+  return fetch(`${base}${route}`, { ...options, headers: { Authorization: `Bearer ${token}`, ...options.headers } });
+}
+function form(bytes, type, designId) {
+  const data = new FormData();
+  if (designId !== undefined) data.append('designId', designId);
+  data.append('photo', new Blob([bytes], { type }), 'phone-upload');
+  return data;
+}
+
+before(async () => { directory = await mkdtemp(path.join(os.tmpdir(), 'gurukripa-photo-test-')); await start(); });
+after(async () => {
+  if (server?.listening) await stop();
+  if (directory && path.dirname(directory) === path.resolve(os.tmpdir()) && path.basename(directory).startsWith('gurukripa-photo-test-')) {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('health is available, but photo endpoints require the token', async () => {
+  assert.equal((await fetch(`${base}/health`)).status, 200);
+  assert.equal((await fetch(`${base}/api/photos`)).status, 401);
+  assert.equal((await request('/api/photos', { headers: { Authorization: 'Bearer wrong' } })).status, 401);
+});
+
+test('upload preserves original, generates a thumbnail, and supports design lookup after restart', async () => {
+  const original = await sharp({ create: { width: 640, height: 320, channels: 3, background: '#bc8c49' } }).jpeg().toBuffer();
+  const uploaded = await request('/api/photos', { method: 'POST', body: form(original, 'image/jpeg', '00017') });
+  assert.equal(uploaded.status, 201);
+  const { photo } = await uploaded.json();
+  assert.equal(photo.designId, '00017');
+  assert.equal(photo.mimeType, 'image/jpeg');
+  assert.equal(photo.width, 640);
+  const downloaded = await request(photo.originalUrl);
+  assert.equal(downloaded.status, 200);
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), original);
+  const thumb = await request(photo.thumbnailUrl);
+  assert.equal(thumb.status, 200);
+  const thumbMeta = await sharp(Buffer.from(await thumb.arrayBuffer())).metadata();
+  assert.equal(thumbMeta.format, 'webp');
+  assert.equal(thumbMeta.width, 480);
+  await stop(); await start();
+  const listing = await (await request('/api/photos?designId=00017')).json();
+  assert.deepEqual(listing.photos.map(item => item.id), [photo.id]);
+  const notFound = await (await request('/api/photos?designId=17')).json();
+  assert.equal(notFound.photos.length, 0);
+});
+
+test('an unlinked photo can be stored without a Design ID', async () => {
+  const png = await sharp({ create: { width: 5, height: 5, channels: 3, background: 'red' } }).png().toBuffer();
+  const response = await request('/api/photos', { method: 'POST', body: form(png, 'image/png') });
+  assert.equal(response.status, 201);
+  const { photo } = await response.json();
+  assert.equal(photo.designId, null);
+  const linked = await request(`/api/photos/${photo.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ designId: 'ABC-01' }) });
+  assert.equal(linked.status, 200);
+  assert.equal((await linked.json()).photo.designId, 'ABC-01');
+  assert.equal((await (await request(photo.originalUrl)).arrayBuffer()).byteLength, png.length);
+});
+
+test('rejects corrupt or unsupported uploads and oversized files', async () => {
+  const bad = await request('/api/photos', { method: 'POST', body: form(Buffer.from('not an image'), 'image/jpeg') });
+  assert.equal(bad.status, 415);
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="5" height="5"></svg>');
+  assert.equal((await request('/api/photos', { method: 'POST', body: form(svg, 'image/svg+xml') })).status, 415);
+  const tooLarge = Buffer.alloc(12 * 1024 * 1024 + 1);
+  assert.equal((await request('/api/photos', { method: 'POST', body: form(tooLarge, 'image/jpeg') })).status, 413);
+  assert.equal((await request('/api/photos/not-a-uuid/original')).status, 404);
+});
+
+test('validates metadata and pagination', async () => {
+  const png = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'blue' } }).png().toBuffer();
+  assert.equal((await request('/api/photos', { method: 'POST', body: form(png, 'image/png', 'x'.repeat(51)) })).status, 400);
+  assert.equal((await request('/api/photos?limit=101')).status, 400);
+  assert.equal((await request('/api/photos?offset=-1')).status, 400);
+});
