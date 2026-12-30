@@ -22,17 +22,19 @@ This is a first server, not the Android app. Photo editing, price and QR overlay
 
 ## Start on the desktop
 
-Open PowerShell in this folder. Generate a random token once, store it securely, and use the same value when restarting the server and configuring the Android app. Anyone with the token can read, upload and relink photos.
+Open PowerShell in this folder. Copy the example to `.env` if you do not already have one, then fill in the token and settings in a local editor. Never commit or share `.env`: anyone with its token can read, upload and relink photos. Restrict access to that file and any TLS private key.
 
 ```powershell
 npm ci
-$env:PHOTO_API_TOKEN = node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))"
-# Display it locally once and save it securely; do not share it in chat or commit it.
-$env:PHOTO_API_TOKEN
+if (-not (Test-Path .env)) { Copy-Item .env.example .env } else { Write-Host '.env already exists; it was not overwritten.' }
+# Generate a token once and put it into PHOTO_API_TOKEN in .env.
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+# Edit .env locally and save it before starting the server.
+notepad .env
 npm start
 ```
 
-On later starts, set `$env:PHOTO_API_TOKEN` to the **same saved token** before running `npm start`. The token is supplied by the environment and is not stored by this service. To rotate it, stop the server, choose a new token, restart, and update every client. Stop the server with Ctrl+C. It does not install or start a Windows service automatically.
+The server automatically loads `.env` from its own folder at startup. Values in the file take precedence over matching environment variables, including when a value is empty. For settings omitted from the file, environment variables and then built-in defaults are used. To use a different configuration file, set `PHOTO_ENV_FILE` to its path before starting; a missing explicitly specified file is an error. Use the same saved token when restarting and configuring the Android app. To rotate it, stop the server, choose a new token, restart, and update every client. Stop the server with Ctrl+C. It does not install or start a Windows service automatically.
 
 The default address is `http://127.0.0.1:3847`, reachable only from the desktop. A phone cannot use `127.0.0.1` to reach the desktop: on the phone that address means the phone itself.
 
@@ -40,14 +42,16 @@ The default address is `http://127.0.0.1:3847`, reachable only from the desktop.
 
 Use HTTPS and a certificate that the Android app trusts. Configure the desktop firewall and network separately, limiting access to the trusted shop network. The server intentionally refuses to bind outside localhost without TLS unless the explicit test-only override below is set.
 
-```powershell
-$env:PHOTO_HOST = '0.0.0.0'
-$env:PHOTO_PORT = '3847'
-$env:PHOTO_TLS_CERT = 'C:\path\to\server-certificate.pem'
-$env:PHOTO_TLS_KEY = 'C:\path\to\server-private-key.pem'
-# Set PHOTO_API_TOKEN to the saved token in this same PowerShell session.
-npm start
+Edit `.env`, using the actual certificate and key paths (forward slashes also work on Windows):
+
+```dotenv
+PHOTO_HOST=0.0.0.0
+PHOTO_PORT=3847
+PHOTO_TLS_CERT=C:/path/to/server-certificate.pem
+PHOTO_TLS_KEY=C:/path/to/server-private-key.pem
 ```
+
+Keep the saved `PHOTO_API_TOKEN` in `.env`, then run `npm start`. Do not replace a working `.env` with the example or regenerate the token unless you intend to reconfigure clients.
 
 Use the desktop's reachable address or hostname in the Android app, not `0.0.0.0`. A certificate must match that address or hostname and be trusted by the client. Protect the private key and do not disable certificate verification in the app.
 

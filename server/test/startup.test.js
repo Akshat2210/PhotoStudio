@@ -9,7 +9,7 @@ import path from 'node:path';
 function startWith(environment) {
   return spawnSync(process.execPath, [path.resolve('src/server.js')], {
     encoding: 'utf8', timeout: 5000,
-    env: { ...process.env, PHOTO_TLS_CERT: '', PHOTO_TLS_KEY: '', PHOTO_ALLOW_INSECURE_LAN: '', ...environment },
+    env: { ...process.env, PHOTO_ENV_FILE: path.resolve('test/fixtures/empty.env'), PHOTO_TLS_CERT: '', PHOTO_TLS_KEY: '', PHOTO_ALLOW_INSECURE_LAN: '', ...environment },
   });
 }
 
@@ -32,7 +32,7 @@ test('standalone server starts on localhost and responds', async () => {
   await new Promise((resolve, reject) => probe.close(error => error ? reject(error) : resolve()));
   const directory = await mkdtemp(path.join(os.tmpdir(), 'gurukripa-photo-start-'));
   const child = spawn(process.execPath, [path.resolve('src/server.js')], {
-    env: { ...process.env, PHOTO_HOST: '127.0.0.1', PHOTO_PORT: String(port), PHOTO_TLS_CERT: '', PHOTO_TLS_KEY: '',
+    env: { ...process.env, PHOTO_ENV_FILE: path.resolve('test/fixtures/empty.env'), PHOTO_HOST: '127.0.0.1', PHOTO_PORT: String(port), PHOTO_TLS_CERT: '', PHOTO_TLS_KEY: '',
       PHOTO_ALLOW_INSECURE_LAN: '', PHOTO_STORAGE_DIR: directory,
       PHOTO_API_TOKEN: 'test-token-0123456789-abcdefghijklmnopqrstuvwxyz' },
     stdio: ['ignore', 'pipe', 'pipe'],
