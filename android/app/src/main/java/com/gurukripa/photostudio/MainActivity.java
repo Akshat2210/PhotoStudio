@@ -69,6 +69,7 @@ public final class MainActivity extends Activity {
         addButton("Choose a photo",()->{ Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"); startActivityForResult(i,PICK); });
         addButton("Local drafts",this::drafts);
         addButton("Server gallery",()->gallery("",false,0));
+        addButton("Photo categories",()->categoryBrowser(null,0));
         addButton("Server setup",this::serverSettings);
         content.addView(text("Original photos stay in private local drafts. Price tags are snapshots and do not update billing prices."));
     }
@@ -341,18 +342,100 @@ public final class MainActivity extends Activity {
             } catch(Exception e) { runOnUiThread(()->{if(version==screenVersion) message("Gallery unavailable",safeError(e));}); }
         });
     }
-    private void photoDetails(String id,String design) {
+    private void photoDetails(String id,String design) { photoDetails(id,design,null); }
+    private void photoDetails(String id,String design,Runnable refresh) {
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(dp(16),0,dp(16),0);
         ImageView preview=new ImageView(this); preview.setAdjustViewBounds(true); box.addView(preview,new LinearLayout.LayoutParams(-1,dp(260)));
         EditText value=field("Design ID (blank unlinks)",design); box.addView(value);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Photo details").setView(box).setPositiveButton("Save Design ID",(d,w)->{
             final String selected; try { selected=DesignRules.validate(value.getText().toString()); } catch(Exception e) { message("Invalid Design ID",e.getMessage()); return; }
             io.execute(()->{try {api().assign(id,selected);runOnUiThread(()->toast("Photo association updated."));} catch(Exception e){runOnUiThread(()->message("Could not update",safeError(e)));}});
-        }).setNegativeButton("Close",null).create(); dialog.show();
+        }).setNeutralButton("Move to category",(d,w)->chooseCategory(null,selected->io.execute(()->{
+            try { api().assignCategory(id,selected); runOnUiThread(()->{ toast("Photo category updated."); if(refresh!=null)refresh.run(); }); }
+            catch(Exception e) { runOnUiThread(()->message("Could not move photo",safeError(e))); }
+        }))).setNegativeButton("Close",null).create(); dialog.show();
         io.execute(()->{ try { byte[] bytes=api().image(id,false); BitmapFactory.Options bounds=new BitmapFactory.Options(); bounds.inJustDecodeBounds=true; BitmapFactory.decodeByteArray(bytes,0,bytes.length,bounds);
             BitmapFactory.Options options=new BitmapFactory.Options(); options.inSampleSize=1; while(bounds.outWidth/options.inSampleSize>2048||bounds.outHeight/options.inSampleSize>2048) options.inSampleSize*=2;
             Bitmap b=BitmapFactory.decodeByteArray(bytes,0,bytes.length,options); runOnUiThread(()->{if(dialog.isShowing())preview.setImageBitmap(b);});
         } catch(Exception e) {runOnUiThread(()->{if(dialog.isShowing())toast("Original photo could not be loaded.");});} });
+    }
+    private interface CategoryChoice { void selected(String id); }
+    private String categoryPath(JSONArray all,JSONObject item) {
+        ArrayList<String> names=new ArrayList<>(); JSONObject current=item;
+        for(int steps=0; current!=null && steps<=all.length(); steps++) {
+            names.add(0,current.optString("name")); String parent=current.isNull("parentId")?null:current.optString("parentId",null); current=null;
+            if(parent!=null) for(int i=0;i<all.length();i++) { JSONObject candidate=all.optJSONObject(i); if(candidate!=null && parent.equals(candidate.optString("id"))) {current=candidate;break;} }
+        }
+        return android.text.TextUtils.join(" / ",names);
+    }
+    private void chooseCategory(String excluded,CategoryChoice action) {
+        final int version=screenVersion;
+        io.execute(()->{ try { JSONArray all=api().categories(); runOnUiThread(()->{
+            if(version!=screenVersion)return;
+            ArrayList<String> labels=new ArrayList<>(), ids=new ArrayList<>(); labels.add("Uncategorized / top level"); ids.add(null);
+            for(int i=0;i<all.length();i++) { JSONObject c=all.optJSONObject(i); if(c==null || c.optString("id").equals(excluded))continue; labels.add(categoryPath(all,c)); ids.add(c.optString("id")); }
+            new AlertDialog.Builder(this).setTitle("Choose category").setItems(labels.toArray(new String[0]),(d,index)->action.selected(ids.get(index))).setNegativeButton("Cancel",null).show();
+        }); } catch(Exception e) { runOnUiThread(()->{if(version==screenVersion)message("Categories unavailable",safeError(e));}); } });
+    }
+    private void categoryNameDialog(String id,String parent,String initial) {
+        EditText name=field("Category name",initial);
+        new AlertDialog.Builder(this).setTitle(id==null?"New category":"Rename category").setView(name).setPositiveButton("Save",(d,w)->{
+            String value=name.getText().toString().trim(); if(value.isEmpty()) { message("Name required","Enter a category name."); return; }
+            final int version=screenVersion;
+            io.execute(()->{ try { if(id==null)api().createCategory(value,parent); else api().updateCategory(id,new JSONObject().put("name",value));
+                runOnUiThread(()->{if(version==screenVersion)categoryBrowser(id==null?parent:id,0);});
+            } catch(Exception e) { runOnUiThread(()->{if(version==screenVersion)message("Could not save category","Check the name is unique in this category, then try again. "+safeError(e));}); } });
+        }).setNegativeButton("Cancel",null).show();
+    }
+    private void categoryBrowser(String selected,int offset) {
+        page("Photo categories","Browse folders and organize your server photos.");
+        LinearLayout crumbs=new LinearLayout(this); crumbs.setOrientation(LinearLayout.VERTICAL); content.addView(crumbs);
+        LinearLayout folders=new LinearLayout(this); folders.setOrientation(LinearLayout.VERTICAL); content.addView(folders);
+        addButton("New category here",()->categoryNameDialog(null,selected,""));
+        if(selected==null) addButton("Uncategorized photos",()->categoryPhotos("uncategorized","Uncategorized",0));
+        else {
+            addButton("Photos in this category",()->categoryPhotos(selected,"Category photos",0));
+            addButton("Rename category",()->{
+                final int version=screenVersion; io.execute(()->{try {JSONArray all=api().categories(); JSONObject match=null; for(int i=0;i<all.length();i++){JSONObject c=all.optJSONObject(i);if(c!=null&&selected.equals(c.optString("id"))){match=c;break;}} final JSONObject found=match;
+                    runOnUiThread(()->{if(version==screenVersion && found!=null)categoryNameDialog(selected,null,found.optString("name"));});
+                }catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Categories unavailable",safeError(e));});}});
+            });
+            addButton("Move category",()->chooseCategory(selected,target->{
+                final int version=screenVersion; io.execute(()->{try {api().updateCategory(selected,new JSONObject().put("parentId",target==null?JSONObject.NULL:target)); runOnUiThread(()->{if(version==screenVersion)categoryBrowser(selected,0);});}
+                catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Could not move category","Choose a different parent outside this category and its subcategories. "+safeError(e));});}});
+            }));
+            addButton("Delete empty category",()->new AlertDialog.Builder(this).setTitle("Delete category?").setMessage("Only empty categories can be deleted. Photos and subcategories must be moved first.").setPositiveButton("Delete",(d,w)->{
+                final int version=screenVersion; io.execute(()->{try {api().deleteCategory(selected);runOnUiThread(()->{if(version==screenVersion)categoryBrowser(null,0);});}catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Could not delete category","Move any photos and subcategories first. "+safeError(e));});}});
+            }).setNegativeButton("Cancel",null).show());
+        }
+        addButton("Back to home",this::home); final int version=screenVersion;
+        io.execute(()->{try {JSONArray all=api().categories(); runOnUiThread(()->{
+            if(version!=screenVersion)return; JSONObject current=null;
+            for(int i=0;i<all.length();i++){JSONObject c=all.optJSONObject(i);if(c!=null&&selected!=null&&selected.equals(c.optString("id")))current=c;}
+            if(selected!=null && current==null) {message("Category unavailable","It may have been removed. Return to the top level.");return;}
+            crumbs.addView(button("All categories",()->categoryBrowser(null,0)));
+            if(current!=null) {
+                ArrayList<JSONObject> ancestors=new ArrayList<>(); JSONObject cursor=current;
+                for(int steps=0;cursor!=null && steps<=all.length();steps++){ancestors.add(0,cursor);String parent=cursor.isNull("parentId")?null:cursor.optString("parentId",null);cursor=null;if(parent!=null)for(int i=0;i<all.length();i++){JSONObject c=all.optJSONObject(i);if(c!=null&&parent.equals(c.optString("id"))){cursor=c;break;}}}
+                for(JSONObject c:ancestors){String id=c.optString("id");crumbs.addView(button("› "+c.optString("name"),()->categoryBrowser(id,0)));}
+            }
+            int count=0; for(int i=0;i<all.length();i++){JSONObject c=all.optJSONObject(i);if(c==null)continue;String parent=c.isNull("parentId")?null:c.optString("parentId",null);if(!java.util.Objects.equals(selected,parent))continue;count++;String id=c.optString("id");folders.addView(button("📁 "+c.optString("name"),()->categoryBrowser(id,0)));}
+            if(count==0)folders.addView(text("No subcategories here."));
+        });}catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Categories unavailable",safeError(e));});}});
+    }
+    private void categoryPhotos(String category,String title,int offset) {
+        page(title,"Photos directly in this category. Tap a photo to preview or move it.");
+        LinearLayout results=new LinearLayout(this); results.setOrientation(LinearLayout.VERTICAL); content.addView(results);
+        LinearLayout nav=row(); small(nav,"Previous",()->categoryPhotos(category,title,Math.max(0,offset-100))); small(nav,"Next",()->categoryPhotos(category,title,offset+100)); content.addView(nav);
+        addButton("Back to categories",()->categoryBrowser(category.equals("uncategorized")?null:category,0)); final int version=screenVersion;
+        io.execute(()->{try {JSONArray photos=api().listCategory(category,offset);runOnUiThread(()->{
+            if(version!=screenVersion)return; if(photos.length()==0)results.addView(text("No photos on this page."));
+            for(int i=0;i<photos.length();i++){JSONObject p=photos.optJSONObject(i);if(p==null)continue;String id=p.optString("id"), design=p.isNull("designId")?"":p.optString("designId","");
+                LinearLayout card=row();ImageView thumb=new ImageView(this);thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);card.addView(thumb,new LinearLayout.LayoutParams(dp(72),dp(72)));
+                card.addView(button(design.isEmpty()?"Photo (no Design ID)":design,()->photoDetails(id,design,()->categoryPhotos(category,title,offset))),new LinearLayout.LayoutParams(0,dp(72),1));results.addView(card);
+                io.execute(()->{try{byte[] bytes=api().image(id,true);Bitmap b=BitmapFactory.decodeByteArray(bytes,0,bytes.length);runOnUiThread(()->{if(version==screenVersion)thumb.setImageBitmap(b);});}catch(Exception ignored){}});
+            }
+        });}catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Photos unavailable",safeError(e));});}});
     }
     @Override public void onBackPressed() { home(); }
 }

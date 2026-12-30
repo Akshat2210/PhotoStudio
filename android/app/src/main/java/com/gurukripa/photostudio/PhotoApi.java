@@ -47,6 +47,27 @@ final class PhotoApi {
         if (design != null && !design.isEmpty()) path += "&designId=" + URLEncoder.encode(design, StandardCharsets.UTF_8.name());
         return new JSONObject(new String(response(connection(path,"GET"), 1024*1024), StandardCharsets.UTF_8)).getJSONArray("photos");
     }
+    JSONArray categories() throws Exception {
+        return new JSONObject(new String(response(connection("/api/categories","GET"),1024*1024),StandardCharsets.UTF_8)).getJSONArray("categories");
+    }
+    JSONArray listCategory(String category, int offset) throws Exception {
+        String path="/api/photos?limit=100&offset="+offset+"&categoryId="+URLEncoder.encode(category,StandardCharsets.UTF_8.name());
+        return new JSONObject(new String(response(connection(path,"GET"),1024*1024),StandardCharsets.UTF_8)).getJSONArray("photos");
+    }
+    private void jsonRequest(String path,String method,JSONObject body) throws Exception {
+        HttpsURLConnection c=connection(path,method);
+        if(body!=null) { c.setDoOutput(true); c.setRequestProperty("Content-Type","application/json");
+            try(OutputStream out=c.getOutputStream()) { out.write(body.toString().getBytes(StandardCharsets.UTF_8)); } }
+        response(c,64*1024);
+    }
+    void createCategory(String name,String parent) throws Exception {
+        jsonRequest("/api/categories","POST",new JSONObject().put("name",name).put("parentId",parent==null?JSONObject.NULL:parent));
+    }
+    void updateCategory(String id,JSONObject changes) throws Exception { jsonRequest("/api/categories/"+id,"PUT",changes); }
+    void deleteCategory(String id) throws Exception { jsonRequest("/api/categories/"+id,"DELETE",null); }
+    void assignCategory(String photo,String category) throws Exception {
+        jsonRequest("/api/photos/"+photo+"/category","PUT",new JSONObject().put("categoryId",category==null?JSONObject.NULL:category));
+    }
     byte[] image(String id, boolean thumbnail) throws Exception {
         if (!id.matches("[a-fA-F0-9-]{36}")) throw new IOException("Invalid photo identifier.");
         return response(connection("/api/photos/"+id+(thumbnail?"/thumbnail":"/original"),"GET"), MAX_UPLOAD + 1024);

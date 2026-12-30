@@ -31,6 +31,7 @@ The token is encrypted with a key held by Android Keystore. App backup is disabl
 - Add text, a styled price label and a QR code. Tap **Price**, **Text** or **QR** to open its editor, enter the details and apply them. In the price editor, press Enter to put the price on multiple lines. Drag on the photo to move the selected overlay, and use two fingers to resize or rotate it. Scroll the page outside the photo area. QR content is the configured identifier prefix plus Design ID. The built-in QR test checks generated content; test the exported result and printed tag with the intended physical scanner too.
 - Preview before/after, save a JPEG to the phone, or upload the edited or original view. The app preserves the untouched original locally; exports/uploads are re-encoded JPEGs with camera metadata removed and a maximum long edge of 2048 pixels. The server receives each upload as a separate record. A price rendered into an image is a snapshot and is not connected to billing.
 - Use **Server gallery** for exact Design ID search, paginated browsing, thumbnails, original preview and Design ID assignment. The Unlinked view filters the current page; continue to later pages to inspect more.
+- Use **Photo categories** to browse nested categories, create and rename them, move them to another parent, or delete an empty category. Choose **Uncategorized photos** to organize existing uploads. Open a photo and choose **Move to category**; choose Uncategorized to remove its assignment. The server must be updated and restarted first.
 
 ## Recovery and limitations
 

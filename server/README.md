@@ -8,6 +8,7 @@ A standalone Node.js service for storing item photos on a desktop and serving th
 - Preserves the uploaded original, makes a small WebP thumbnail, and stores an optional Design ID alongside photo metadata in a local SQLite index.
 - Lists photos, filters by exact Design ID, and serves original images and thumbnails.
 - Lets a client assign or change a photo's Design ID. No inventory lookup or verification is performed yet.
+- Organizes photos in nested categories. Photos may belong to one category or remain uncategorized; image files are not moved.
 - Requires a bearer token for all `/api` endpoints. The `/health` endpoint returns only a basic status.
 
 This is a first server, not the Android app. Photo editing, price and QR overlays, label generation, user accounts, deletion, automatic backup, and MySQL integration are not implemented. Originals may contain camera EXIF metadata, including location; review this before sharing photos externally.
@@ -65,11 +66,18 @@ Send `Authorization: Bearer <token>` on every `/api` request. JSON responses use
 | --- | --- |
 | `GET /health` | Basic server status; no token required. |
 | `POST /api/photos` | Multipart upload: file field `photo`, optional text field `designId`. |
-| `GET /api/photos?designId=ABC&limit=30&offset=0` | List photos; `designId` is optional and is an exact text match. Limit is 1–100. |
+| `GET /api/photos?designId=ABC&categoryId=uncategorized&limit=30&offset=0` | List photos; optional `designId` is an exact match and `categoryId` is a category ID or `uncategorized`. Only direct members are shown. Limit is 1–100. |
 | `GET /api/photos/{id}` | Photo metadata and relative image URLs. |
 | `GET /api/photos/{id}/original` | Original uploaded bytes. |
 | `GET /api/photos/{id}/thumbnail` | WebP thumbnail. |
 | `PATCH /api/photos/{id}` | JSON `{ "designId": "ABC" }` to link/relink, or `null` to unlink. |
+| `GET /api/categories` | List categories, each with an ID, name and nullable parent ID. |
+| `POST /api/categories` | Create a category using `{ "name": "Earrings", "parentId": null }`. |
+| `PUT /api/categories/{id}` | Rename or move a category using `name` and/or `parentId`; a null parent moves it to the top level. |
+| `DELETE /api/categories/{id}` | Delete an empty category; photos and subcategories must first be moved. |
+| `PUT /api/photos/{id}/category` | Assign or move a photo using `{ "categoryId": "..." }`; use null to remove its category. |
+
+Category tables are created automatically at server startup without changing existing photo records or files. Existing photos start uncategorized. Stop the server and back up the entire storage folder before updating; restart the updated server before using categories in the Android app.
 
 Uploads allow one JPEG, PNG or WebP image, up to 12 MiB and 40 million pixels. The server inspects and decodes the image rather than trusting the supplied filename or MIME type. Design IDs are optional text up to 50 characters, so leading zeroes are retained. Uploads get random server-generated IDs and filenames. Existing photos are never replaced by an upload. A retry after a lost response can create a second photo; automatic deduplication is not implemented.
 

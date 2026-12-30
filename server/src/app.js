@@ -53,13 +53,23 @@ export async function createPhotoApp({ storageDir, token }) {
   const imagesDir = path.join(root, 'photos');
   await mkdir(imagesDir, { recursive: true });
   const db = new DatabaseSync(path.join(root, 'photos.sqlite'));
-  db.exec(`PRAGMA journal_mode=WAL;
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS photos (
       id TEXT PRIMARY KEY, design_id TEXT, created_at TEXT NOT NULL,
       width INTEGER NOT NULL, height INTEGER NOT NULL, original_bytes INTEGER NOT NULL,
       mime_type TEXT NOT NULL, extension TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS idx_photos_design_created ON photos (design_id, created_at DESC, id DESC);`);
+    CREATE INDEX IF NOT EXISTS idx_photos_design_created ON photos (design_id, created_at DESC, id DESC);
+    CREATE TABLE IF NOT EXISTS categories (
+      id TEXT PRIMARY KEY, parent_id TEXT REFERENCES categories(id) ON DELETE RESTRICT,
+      name TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS categories_sibling_name ON categories (coalesce(parent_id, ''), name COLLATE NOCASE);
+    CREATE TABLE IF NOT EXISTS photo_categories (
+      photo_id TEXT PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+      category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE RESTRICT
+    );
+    CREATE INDEX IF NOT EXISTS photo_categories_category ON photo_categories(category_id);`);
   const insert = db.prepare('INSERT INTO photos (id,design_id,created_at,width,height,original_bytes,mime_type,extension) VALUES (?,?,?,?,?,?,?,?)');
   const find = db.prepare('SELECT * FROM photos WHERE id=?');
   const setDesign = db.prepare('UPDATE photos SET design_id=? WHERE id=?');
@@ -83,6 +93,60 @@ export async function createPhotoApp({ storageDir, token }) {
       return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'A valid API token is required.' } });
     }
     next();
+  });
+
+  const findCategory = db.prepare('SELECT id, parent_id AS parentId, name FROM categories WHERE id=?');
+  function category(id) {
+    if (typeof id !== 'string' || !UUID.test(id)) throw new ApiError(404, 'CATEGORY_NOT_FOUND', 'Category not found.');
+    const result = findCategory.get(id.toLowerCase());
+    if (!result) throw new ApiError(404, 'CATEGORY_NOT_FOUND', 'Category not found.');
+    return result;
+  }
+  function categoryName(value) {
+    if (typeof value !== 'string' || !value.trim() || [...value.trim()].length > 80 || /[\x00-\x1f\x7f]/.test(value)) {
+      throw new ApiError(400, 'INVALID_CATEGORY_NAME', 'Category name must be 1 to 80 characters without control characters.');
+    }
+    return value.trim();
+  }
+  function uniqueCategory(name, parentId, exceptId = '') {
+    if (db.prepare("SELECT id FROM categories WHERE parent_id IS ? AND name = ? COLLATE NOCASE AND id <> ?").get(parentId, name, exceptId)) {
+      throw new ApiError(409, 'DUPLICATE_CATEGORY', 'A category with this name already exists here.');
+    }
+  }
+  const json = express.json({ limit: '8kb', strict: true });
+  app.get('/api/categories', (_req, res) => {
+    res.json({ categories: db.prepare('SELECT id, parent_id AS parentId, name FROM categories ORDER BY name COLLATE NOCASE, id').all() });
+  });
+  app.post('/api/categories', json, (req, res) => {
+    if (!req.body || Object.keys(req.body).some(k => !['name', 'parentId'].includes(k))) throw new ApiError(400, 'INVALID_FIELD', 'Provide a name and optional parentId.');
+    const name = categoryName(req.body.name);
+    const parentId = req.body.parentId == null ? null : category(req.body.parentId).id;
+    uniqueCategory(name, parentId);
+    const id = randomUUID();
+    db.prepare('INSERT INTO categories(id,parent_id,name) VALUES (?,?,?)').run(id, parentId, name);
+    res.status(201).json({ category: findCategory.get(id) });
+  });
+  app.put('/api/categories/:id', json, (req, res) => {
+    const current = category(req.params.id);
+    if (!req.body || !Object.keys(req.body).length || Object.keys(req.body).some(k => !['name', 'parentId'].includes(k))) throw new ApiError(400, 'INVALID_FIELD', 'Provide name or parentId.');
+    const name = Object.hasOwn(req.body, 'name') ? categoryName(req.body.name) : current.name;
+    const parentId = Object.hasOwn(req.body, 'parentId') ? (req.body.parentId === null ? null : category(req.body.parentId).id) : current.parentId;
+    let ancestor = parentId;
+    while (ancestor !== null) {
+      if (ancestor === current.id) throw new ApiError(409, 'CATEGORY_CYCLE', 'A category cannot be moved inside itself.');
+      ancestor = category(ancestor).parentId;
+    }
+    uniqueCategory(name, parentId, current.id);
+    db.prepare('UPDATE categories SET name=?,parent_id=? WHERE id=?').run(name, parentId, current.id);
+    res.json({ category: findCategory.get(current.id) });
+  });
+  app.delete('/api/categories/:id', (req, res) => {
+    const current = category(req.params.id);
+    if (db.prepare('SELECT 1 FROM categories WHERE parent_id=? LIMIT 1').get(current.id) || db.prepare('SELECT 1 FROM photo_categories WHERE category_id=? LIMIT 1').get(current.id)) {
+      throw new ApiError(409, 'CATEGORY_NOT_EMPTY', 'Move its photos and subcategories before deleting this category.');
+    }
+    db.prepare('DELETE FROM categories WHERE id=?').run(current.id);
+    res.status(204).end();
   });
 
   const upload = multer({ storage: multer.memoryStorage(), limits: {
@@ -132,7 +196,14 @@ export async function createPhotoApp({ storageDir, token }) {
     const offset = numberParam(req.query.offset, 0, 1_000_000);
     if (limit < 1) throw new ApiError(400, 'INVALID_PAGINATION', 'limit must be between 1 and 100.');
     const designId = textDesignId(req.query.designId);
-    const rows = designId === null ? listAll.all(limit, offset) : listDesign.all(designId, limit, offset);
+    const categoryId = req.query.categoryId;
+    let rows;
+    if (categoryId === undefined) rows = designId === null ? listAll.all(limit, offset) : listDesign.all(designId, limit, offset);
+    else {
+      const selected = categoryId === 'uncategorized' ? null : category(categoryId).id;
+      rows = db.prepare(`SELECT p.* FROM photos p LEFT JOIN photo_categories pc ON pc.photo_id=p.id
+        WHERE pc.category_id IS ? AND (? IS NULL OR p.design_id=?) ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?`).all(selected, designId, designId, limit, offset);
+    }
     res.json({ photos: rows.map(publicPhoto), limit, offset });
   });
   function getPhoto(req) {
@@ -142,6 +213,16 @@ export async function createPhotoApp({ storageDir, token }) {
     return row;
   }
   app.get('/api/photos/:id', (req, res) => res.json({ photo: publicPhoto(getPhoto(req)) }));
+  app.put('/api/photos/:id/category', json, (req, res) => {
+    const photo = getPhoto(req);
+    if (!req.body || !Object.hasOwn(req.body, 'categoryId') || Object.keys(req.body).length !== 1) throw new ApiError(400, 'INVALID_FIELD', 'Provide categoryId or null.');
+    if (req.body.categoryId === null) db.prepare('DELETE FROM photo_categories WHERE photo_id=?').run(photo.id);
+    else {
+      const selected = category(req.body.categoryId);
+      db.prepare('INSERT INTO photo_categories(photo_id,category_id) VALUES (?,?) ON CONFLICT(photo_id) DO UPDATE SET category_id=excluded.category_id').run(photo.id, selected.id);
+    }
+    res.json({ photo: publicPhoto(photo), categoryId: req.body.categoryId });
+  });
   app.patch('/api/photos/:id', express.json({ limit: '2kb', strict: true }), (req, res) => {
     const row = getPhoto(req);
     if (!req.body || !Object.hasOwn(req.body, 'designId') || Object.keys(req.body).some(key => key !== 'designId')) {

@@ -94,3 +94,35 @@ test('validates metadata and pagination', async () => {
   assert.equal((await request('/api/photos?limit=101')).status, 400);
   assert.equal((await request('/api/photos?offset=-1')).status, 400);
 });
+
+test('nested categories organize existing photos safely across restart', async () => {
+  const png = await sharp({ create: { width: 3, height: 3, channels: 3, background: 'gold' } }).png().toBuffer();
+  const photo = (await (await request('/api/photos', { method: 'POST', body: form(png, 'image/png', '00042') })).json()).photo;
+  const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const make = async (name, parentId = null) => {
+    const response = await request('/api/categories', json('POST', { name, parentId }));
+    assert.equal(response.status, 201); return (await response.json()).category;
+  };
+  const root = await make('Jewellery');
+  const child = await make('Earrings', root.id);
+  const leaf = await make('Jhumka', child.id);
+  assert.equal((await request('/api/categories', json('POST', { name: 'earrings', parentId: root.id }))).status, 409);
+  assert.equal((await request(`/api/categories/${root.id}`, json('PUT', { parentId: leaf.id }))).status, 409);
+  assert.equal((await request(`/api/categories/${root.id}`, { method: 'DELETE' })).status, 409);
+  let uncategorized = (await (await request('/api/photos?categoryId=uncategorized')).json()).photos;
+  assert.ok(uncategorized.some(p => p.id === photo.id));
+  assert.equal((await request(`/api/photos/${photo.id}/category`, json('PUT', { categoryId: leaf.id }))).status, 200);
+  assert.equal((await request(`/api/categories/${leaf.id}`, { method: 'DELETE' })).status, 409);
+  assert.equal((await request(`/api/categories/${leaf.id}`, json('PUT', { name: 'Bridal' }))).status, 200);
+  assert.equal((await request(`/api/categories/${leaf.id}`, json('PUT', { parentId: root.id }))).status, 200);
+  await stop(); await start();
+  const categories = (await (await request('/api/categories')).json()).categories;
+  assert.equal(categories.find(c => c.id === leaf.id).parentId, root.id);
+  const listing = (await (await request(`/api/photos?categoryId=${leaf.id}&designId=00042`)).json()).photos;
+  assert.deepEqual(listing.map(p => p.id), [photo.id]);
+  assert.deepEqual(Buffer.from(await (await request(photo.originalUrl)).arrayBuffer()), png);
+  uncategorized = (await (await request('/api/photos?categoryId=uncategorized')).json()).photos;
+  assert.ok(!uncategorized.some(p => p.id === photo.id));
+  assert.equal((await request(`/api/photos/${photo.id}/category`, json('PUT', { categoryId: null }))).status, 200);
+  assert.equal((await request(`/api/categories/${leaf.id}`, { method: 'DELETE' })).status, 204);
+});
