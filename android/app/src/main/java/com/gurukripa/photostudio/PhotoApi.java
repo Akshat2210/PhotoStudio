@@ -70,7 +70,37 @@ final class PhotoApi {
     }
     byte[] image(String id, boolean thumbnail) throws Exception {
         if (!id.matches("[a-fA-F0-9-]{36}")) throw new IOException("Invalid photo identifier.");
-        return response(connection("/api/photos/"+id+(thumbnail?"/thumbnail":"/original"),"GET"), MAX_UPLOAD + 1024);
+        return response(connection("/api/photos/"+id+(thumbnail?"/thumbnail":"/original"),"GET"), 30 * 1024 * 1024 + 1024);
+    }
+    JSONObject project(String id) throws Exception {
+        if(!id.matches("[a-fA-F0-9-]{36}"))throw new IOException("Invalid photo identifier.");
+        return new JSONObject(new String(response(connection("/api/photos/"+id+"/project","GET"),512*1024),StandardCharsets.UTF_8));
+    }
+    byte[] editedImage(String id) throws Exception {
+        if(!id.matches("[a-fA-F0-9-]{36}"))throw new IOException("Invalid photo identifier.");
+        return response(connection("/api/photos/"+id+"/edited","GET"),MAX_UPLOAD+1024);
+    }
+    JSONObject saveProject(String id,String operation,int revision,String design,JSONObject layers,byte[] original,byte[] edited) throws Exception {
+        if(!id.matches("[a-fA-F0-9-]{36}") || !operation.matches("[a-fA-F0-9-]{36}"))throw new IllegalArgumentException("Invalid project identifier.");
+        if(edited.length==0 || edited.length>MAX_UPLOAD || (revision==0 && (original==null || original.length==0 || original.length>30*1024*1024)))throw new IllegalArgumentException("Photo exceeds the upload limit.");
+        String boundary="project-"+UUID.randomUUID(); HttpsURLConnection c=connection("/api/projects/"+id,"PUT");
+        c.setDoOutput(true); c.setChunkedStreamingMode(8192); c.setRequestProperty("Content-Type","multipart/form-data; boundary="+boundary);
+        try(OutputStream out=c.getOutputStream()) {
+            writeField(out,boundary,"operation",operation); writeField(out,boundary,"revision",String.valueOf(revision));
+            writeField(out,boundary,"designId",DesignRules.validate(design)); writeField(out,boundary,"layers",layers.toString());
+            if(original!=null)writeFile(out,boundary,"original",original);
+            writeFile(out,boundary,"edited",edited);
+            out.write(("--"+boundary+"--\r\n").getBytes(StandardCharsets.UTF_8));
+        }
+        return new JSONObject(new String(response(c,64*1024),StandardCharsets.UTF_8));
+    }
+    private static void writeField(OutputStream out,String boundary,String name,String value) throws IOException {
+        out.write(("--"+boundary+"\r\nContent-Disposition: form-data; name=\""+name+"\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write(value.getBytes(StandardCharsets.UTF_8)); out.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    }
+    private static void writeFile(OutputStream out,String boundary,String name,byte[] value) throws IOException {
+        out.write(("--"+boundary+"\r\nContent-Disposition: form-data; name=\""+name+"\"; filename=\"photo\"\r\nContent-Type: application/octet-stream\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        out.write(value); out.write("\r\n".getBytes(StandardCharsets.UTF_8));
     }
     void assign(String id, String design) throws Exception {
         if (!id.matches("[a-fA-F0-9-]{36}")) throw new IOException("Invalid photo identifier.");

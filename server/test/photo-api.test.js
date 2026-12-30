@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
+import { randomUUID } from 'node:crypto';
 import { createPhotoApp } from '../src/app.js';
 
 const token = 'test-token-0123456789-abcdefghijklmnopqrstuvwxyz';
@@ -125,4 +126,50 @@ test('nested categories organize existing photos safely across restart', async (
   assert.ok(!uncategorized.some(p => p.id === photo.id));
   assert.equal((await request(`/api/photos/${photo.id}/category`, json('PUT', { categoryId: null }))).status, 200);
   assert.equal((await request(`/api/categories/${leaf.id}`, { method: 'DELETE' })).status, 204);
+});
+
+test('editable projects preserve originals and layers and reject stale updates', async () => {
+  const original = await sharp({ create: { width: 5, height: 5, channels: 3, background: 'blue' } }).png().toBuffer();
+  const edited = await sharp({ create: { width: 5, height: 5, channels: 3, background: 'red' } }).jpeg().toBuffer();
+  const replacement = await sharp({ create: { width: 5, height: 5, channels: 3, background: 'gold' } }).jpeg().toBuffer();
+  const id = randomUUID(), firstOp = randomUUID();
+  const projectForm = (revision, operation, layers, newImage, source) => {
+    const data = new FormData(); data.append('revision', String(revision)); data.append('operation', operation);
+    data.append('designId', '00017'); data.append('layers', JSON.stringify(layers));
+    if (source) data.append('original', new Blob([source]), 'original');
+    data.append('edited', new Blob([newImage]), 'edited'); return data;
+  };
+  let response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(0, firstOp, { price: '100', qrPrefix: 'ID:' }, edited, original) });
+  assert.equal(response.status, 201);
+  assert.equal((await response.json()).revision, 1);
+  response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(0, firstOp, { price: '100', qrPrefix: 'ID:' }, edited, original) });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).revision, 1);
+  response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(0, firstOp, { price: 'different' }, edited, original) });
+  assert.equal(response.status, 409);
+  const secondOp = randomUUID();
+  response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(1, secondOp, { price: '200', qrPrefix: 'ID:' }, replacement) });
+  assert.equal(response.status, 200);
+  response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(1, randomUUID(), { price: 'stale' }, edited) });
+  assert.equal(response.status, 409);
+  await stop(); await start();
+  const project = await (await request(`/api/photos/${id}/project`)).json();
+  assert.equal(project.revision, 2); assert.equal(project.layers.price, '200'); assert.equal(project.layers.qrPrefix, 'ID:');
+  assert.equal(project.photo.designId, '00017');
+  assert.deepEqual(Buffer.from(await (await request(`/api/photos/${id}/original`)).arrayBuffer()), original);
+  assert.deepEqual(Buffer.from(await (await request(`/api/photos/${id}/edited`)).arrayBuffer()), replacement);
+  assert.equal((await request(`/api/photos/${id}/thumbnail`)).status, 200);
+  const competing = await Promise.all([
+    request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(2, randomUUID(), { price: '300' }, edited) }),
+    request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(2, randomUUID(), { price: '400' }, replacement) }),
+  ]);
+  assert.deepEqual(competing.map(result => result.status).sort(), [200, 409]);
+  const afterRace = await (await request(`/api/photos/${id}/project`)).json();
+  assert.equal(afterRace.revision, 3);
+  assert.equal((await request(`/api/photos/${id}/edited`)).status, 200);
+  const relink = await request(`/api/photos/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ designId: '00018' }) });
+  assert.equal(relink.status, 200);
+  response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(3, randomUUID(), { price: 'outdated design' }, edited) });
+  assert.equal(response.status, 409);
+  assert.equal((await (await request(`/api/photos/${id}/project`)).json()).photo.designId, '00018');
 });

@@ -2,7 +2,7 @@ import express from 'express';
 import multer from 'multer';
 import sharp from 'sharp';
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -69,7 +69,12 @@ export async function createPhotoApp({ storageDir, token }) {
       photo_id TEXT PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
       category_id TEXT NOT NULL REFERENCES categories(id) ON DELETE RESTRICT
     );
-    CREATE INDEX IF NOT EXISTS photo_categories_category ON photo_categories(category_id);`);
+    CREATE INDEX IF NOT EXISTS photo_categories_category ON photo_categories(category_id);
+    CREATE TABLE IF NOT EXISTS photo_projects (
+      photo_id TEXT PRIMARY KEY REFERENCES photos(id) ON DELETE RESTRICT,
+      revision INTEGER NOT NULL, layers TEXT NOT NULL, edited_file TEXT NOT NULL,
+      thumbnail_file TEXT NOT NULL, last_operation TEXT NOT NULL, operation_hash TEXT NOT NULL
+    );`);
   const insert = db.prepare('INSERT INTO photos (id,design_id,created_at,width,height,original_bytes,mime_type,extension) VALUES (?,?,?,?,?,?,?,?)');
   const find = db.prepare('SELECT * FROM photos WHERE id=?');
   const setDesign = db.prepare('UPDATE photos SET design_id=? WHERE id=?');
@@ -212,6 +217,85 @@ export async function createPhotoApp({ storageDir, token }) {
     if (!row) throw new ApiError(404, 'NOT_FOUND', 'Photo not found.');
     return row;
   }
+  const projectUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 2, fields: 4, parts: 6, fieldSize: 256 * 1024 } });
+  const findProject = db.prepare('SELECT * FROM photo_projects WHERE photo_id=?');
+  app.get('/api/photos/:id/project', (req, res) => {
+    const photo = getPhoto(req), project = findProject.get(photo.id);
+    if (!project) throw new ApiError(404, 'NO_PROJECT', 'This photo has no editable layers.');
+    res.json({ photo: publicPhoto(photo), revision: project.revision, layers: JSON.parse(project.layers), lastOperation: project.last_operation });
+  });
+  app.put('/api/projects/:id', (req, res, next) => {
+    if (uploadsInProgress >= 3) return next(new ApiError(503, 'BUSY', 'Too many uploads; try again shortly.'));
+    uploadsInProgress++; let released = false;
+    const release = () => { if (!released) { released = true; uploadsInProgress--; } };
+    res.once('finish', release); res.once('close', release); next();
+  }, projectUpload.fields([{ name: 'original', maxCount: 1 }, { name: 'edited', maxCount: 1 }]), async (req, res) => {
+    const id = req.params.id.toLowerCase();
+    if (!UUID.test(id)) throw new ApiError(400, 'INVALID_PROJECT', 'Invalid project ID.');
+    if (Object.keys(req.body).some(key => !['layers', 'designId', 'revision', 'operation'].includes(key))) throw new ApiError(400, 'INVALID_FIELD', 'Invalid project field.');
+    const operation = req.body.operation;
+    if (typeof operation !== 'string' || !UUID.test(operation)) throw new ApiError(400, 'INVALID_OPERATION', 'Invalid operation ID.');
+    if (!/^\d+$/.test(req.body.revision || '') || !Number.isSafeInteger(Number(req.body.revision))) throw new ApiError(400, 'INVALID_REVISION', 'Invalid revision.');
+    const revision = Number(req.body.revision), designId = textDesignId(req.body.designId);
+    let layers;
+    try { layers = JSON.parse(req.body.layers); } catch { throw new ApiError(400, 'INVALID_LAYERS', 'Invalid layer settings.'); }
+    if (!layers || typeof layers !== 'object' || Array.isArray(layers)) throw new ApiError(400, 'INVALID_LAYERS', 'Layer settings must be an object.');
+    const edited = req.files?.edited?.[0], original = req.files?.original?.[0];
+    if (!edited || edited.size > MAX_FILE_BYTES || (revision === 0 && !original)) throw new ApiError(400, 'INVALID_PROJECT_FILES', 'An edited image and an original for new projects are required.');
+    const operationHash = createHash('sha256').update(JSON.stringify([revision, designId, layers])).update(edited.buffer).update(original?.buffer || Buffer.alloc(0)).digest('hex');
+    const existing = findProject.get(id);
+    if (existing?.last_operation === operation) {
+      if (existing.operation_hash !== operationHash) throw new ApiError(409, 'OPERATION_CONFLICT', 'This operation ID was used for different content.');
+      return res.json({ photo: publicPhoto(find.get(id)), revision: existing.revision });
+    }
+    if ((existing?.revision || 0) !== revision || (!existing && find.get(id))) throw new ApiError(409, 'REVISION_CONFLICT', 'The server photo changed. Open it again before saving.');
+    if (existing && original) throw new ApiError(400, 'ORIGINAL_IMMUTABLE', 'The original cannot be replaced.');
+    let meta, editedThumb, originalMeta;
+    try {
+      const image = sharp(edited.buffer, { limitInputPixels: MAX_PIXELS, failOn: 'warning' });
+      meta = await image.metadata();
+      if (!FORMAT[meta.format] || !meta.width || !meta.height || (meta.pages || 1) !== 1) throw new Error('Invalid edited image');
+      editedThumb = await image.rotate().resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true }).webp({ quality: 78 }).toBuffer();
+      if (original) {
+        originalMeta = await sharp(original.buffer, { limitInputPixels: MAX_PIXELS, failOn: 'warning' }).metadata();
+        if (!FORMAT[originalMeta.format] || !originalMeta.width || !originalMeta.height || (originalMeta.pages || 1) !== 1) throw new Error('Invalid original image');
+        await sharp(original.buffer, { limitInputPixels: MAX_PIXELS, failOn: 'warning' }).stats();
+      }
+    } catch { throw new ApiError(415, 'INVALID_IMAGE', 'Project images must be valid single JPEG, PNG or WebP images.'); }
+    const dir = path.join(imagesDir, id), next = revision + 1;
+    const editedFile = `edited-${operation}.${FORMAT[meta.format][0]}`, thumbFile = `thumb-${operation}.webp`;
+    let madeDir = false, saved = false, wroteEdited = false, wroteThumb = false;
+    try {
+      if (!existing) { await mkdir(dir); madeDir = true; await writeFile(path.join(dir, `original.${FORMAT[originalMeta.format][0]}`), original.buffer, { flag: 'wx' }); }
+      await writeFile(path.join(dir, editedFile), edited.buffer, { flag: 'wx' });
+      wroteEdited = true;
+      await writeFile(path.join(dir, thumbFile), editedThumb, { flag: 'wx' });
+      wroteThumb = true;
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const current = findProject.get(id);
+        if ((current?.revision || 0) !== revision) throw new ApiError(409, 'REVISION_CONFLICT', 'The server photo changed. Open it again before saving.');
+        if (!existing) {
+          insert.run(id, designId, new Date().toISOString(), originalMeta.width, originalMeta.height, original.size, FORMAT[originalMeta.format][1], FORMAT[originalMeta.format][0]);
+          db.prepare('INSERT INTO photo_projects VALUES (?,?,?,?,?,?,?)').run(id, next, JSON.stringify(layers), editedFile, thumbFile, operation, operationHash);
+        } else {
+          db.prepare('UPDATE photos SET design_id=? WHERE id=?').run(designId, id);
+          db.prepare('UPDATE photo_projects SET revision=?,layers=?,edited_file=?,thumbnail_file=?,last_operation=?,operation_hash=? WHERE photo_id=?').run(next, JSON.stringify(layers), editedFile, thumbFile, operation, operationHash, id);
+        }
+        db.exec('COMMIT'); saved = true;
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    } finally {
+      if (!saved) {
+        if (madeDir) await rm(dir, { recursive: true, force: true });
+        else { if (wroteEdited) await rm(path.join(dir, editedFile), { force: true }); if (wroteThumb) await rm(path.join(dir, thumbFile), { force: true }); }
+      }
+    }
+    if (existing) {
+      await rm(path.join(dir, existing.edited_file), { force: true }).catch(() => {});
+      await rm(path.join(dir, existing.thumbnail_file), { force: true }).catch(() => {});
+    }
+    res.status(existing ? 200 : 201).json({ photo: publicPhoto(find.get(id)), revision: next });
+  });
   app.get('/api/photos/:id', (req, res) => res.json({ photo: publicPhoto(getPhoto(req)) }));
   app.put('/api/photos/:id/category', json, (req, res) => {
     const photo = getPhoto(req);
@@ -229,7 +313,12 @@ export async function createPhotoApp({ storageDir, token }) {
       throw new ApiError(400, 'INVALID_FIELD', 'Provide only the designId field.');
     }
     const designId = textDesignId(req.body.designId);
-    setDesign.run(designId, row.id);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      setDesign.run(designId, row.id);
+      if (findProject.get(row.id) && designId !== row.design_id) db.prepare('UPDATE photo_projects SET revision=revision+1,last_operation=?,operation_hash=? WHERE photo_id=?').run(randomUUID(), '', row.id);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
     res.json({ photo: publicPhoto(find.get(row.id)) });
   });
   app.get('/api/photos/:id/original', (req, res, next) => {
@@ -240,9 +329,15 @@ export async function createPhotoApp({ storageDir, token }) {
   });
   app.get('/api/photos/:id/thumbnail', (req, res, next) => {
     const row = getPhoto(req);
-    res.type('image/webp').sendFile(path.join(imagesDir, row.id, 'thumbnail.webp'), error => {
+    const project = findProject.get(row.id);
+    res.type('image/webp').sendFile(path.join(imagesDir, row.id, project ? project.thumbnail_file : 'thumbnail.webp'), error => {
       if (error && !res.headersSent) next(new ApiError(404, 'FILE_UNAVAILABLE', 'The thumbnail is unavailable.'));
     });
+  });
+  app.get('/api/photos/:id/edited', (req, res, next) => {
+    const row = getPhoto(req), project = findProject.get(row.id);
+    if (!project) throw new ApiError(404, 'NO_PROJECT', 'This photo has no edited copy.');
+    res.sendFile(path.join(imagesDir, row.id, project.edited_file), error => { if (error && !res.headersSent) next(new ApiError(404, 'FILE_UNAVAILABLE', 'The edited photo is unavailable.')); });
   });
   app.use((req, res) => res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Endpoint not found.' } }));
   app.use((error, _req, res, _next) => {

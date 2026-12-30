@@ -9,9 +9,10 @@ A standalone Node.js service for storing item photos on a desktop and serving th
 - Lists photos, filters by exact Design ID, and serves original images and thumbnails.
 - Lets a client assign or change a photo's Design ID. No inventory lookup or verification is performed yet.
 - Organizes photos in nested categories. Photos may belong to one category or remain uncategorized; image files are not moved.
+- Stores editable photo projects with the untouched original, current edited image, and editor settings; revision checks protect against overwriting newer project edits.
 - Requires a bearer token for all `/api` endpoints. The `/health` endpoint returns only a basic status.
 
-This is a first server, not the Android app. Photo editing, price and QR overlays, label generation, user accounts, deletion, automatic backup, and MySQL integration are not implemented. Originals may contain camera EXIF metadata, including location; review this before sharing photos externally.
+The server stores editor settings supplied by the Android app, but does not itself render edits. Label generation, user accounts, photo deletion, automatic backup, and MySQL integration are not implemented. Originals may contain camera EXIF metadata, including location; review this before sharing photos externally.
 
 ## Requirements and storage
 
@@ -76,8 +77,13 @@ Send `Authorization: Bearer <token>` on every `/api` request. JSON responses use
 | `PUT /api/categories/{id}` | Rename or move a category using `name` and/or `parentId`; a null parent moves it to the top level. |
 | `DELETE /api/categories/{id}` | Delete an empty category; photos and subcategories must first be moved. |
 | `PUT /api/photos/{id}/category` | Assign or move a photo using `{ "categoryId": "..." }`; use null to remove its category. |
+| `PUT /api/projects/{id}` | Save an editable photo project as multipart data: `operation` UUID, expected `revision` (0 for creation), `designId`, JSON `layers`, `edited`, and `original` on creation. The ID is a client-generated UUID. Reusing an operation ID with the same payload is safe; stale updates return 409. |
+| `GET /api/photos/{id}/project` | Retrieve saved layers and revision for an editable photo. |
+| `GET /api/photos/{id}/edited` | Retrieve the current edited image for an editable photo. The existing original endpoint returns the unchanged original. |
 
 Category tables are created automatically at server startup without changing existing photo records or files. Existing photos start uncategorized. Stop the server and back up the entire storage folder before updating; restart the updated server before using categories in the Android app.
+
+Editable project tables are also created at startup. Existing separate photo uploads remain unchanged and do not acquire editable layers automatically. Project originals may be up to 30 MiB; edited images up to 12 MiB. Keep backups of the complete storage folder; a sudden shutdown may leave unused project files that must be investigated before cleanup.
 
 Uploads allow one JPEG, PNG or WebP image, up to 12 MiB and 40 million pixels. The server inspects and decodes the image rather than trusting the supplied filename or MIME type. Design IDs are optional text up to 50 characters, so leading zeroes are retained. Uploads get random server-generated IDs and filenames. Existing photos are never replaced by an upload. A retry after a lost response can create a second photo; automatic deduplication is not implemented.
 

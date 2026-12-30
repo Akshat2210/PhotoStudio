@@ -14,6 +14,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.*;
@@ -25,6 +26,7 @@ import org.json.JSONObject;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,6 +37,8 @@ public final class MainActivity extends Activity {
     private DraftStore store; private SecureSettings settings;
     private File current, capture; private JSONObject state; private Bitmap original; private EditorView editor;
     private final ArrayList<String> history=new ArrayList<>(); private int historyIndex=-1;
+    private final ArrayList<File> draftBatch=new ArrayList<>();
+    private final java.util.HashSet<File> projectSavesInProgress=new java.util.HashSet<>();
     private TextView status; private EditText designField; private LinearLayout content;
     private AlertDialog priceEditorDialog;
     private AlertDialog overlayEditorDialog;
@@ -66,7 +70,7 @@ public final class MainActivity extends Activity {
     private void home() {
         page("Gurukripa Photo Studio","Photograph, edit and organize jewellery images.");
         addButton("Take a photo",()->capture(PHOTO));
-        addButton("Choose a photo",()->{ Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"); startActivityForResult(i,PICK); });
+        addButton("Choose photos",()->{ Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true); startActivityForResult(i,PICK); });
         addButton("Local drafts",this::drafts);
         addButton("Server gallery",()->gallery("",false,0));
         addButton("Photo categories",()->categoryBrowser(null,0));
@@ -98,7 +102,9 @@ public final class MainActivity extends Activity {
             return;
         }
         if(request==SCAN) { scanCapture(); return; }
-        Uri source=request==PICK && data!=null?data.getData():capture==null?null:Uri.fromFile(capture);
+        if(request==PICK) { importSelection(data); return; }
+        if(request!=PHOTO) return;
+        Uri source=capture==null?null:Uri.fromFile(capture);
         if(source==null) { message("Photo unavailable","No image was returned."); return; }
         try {
             if(request==PHOTO) {
@@ -106,6 +112,34 @@ public final class MainActivity extends Activity {
             }
             File dir=store.importPhoto(source); if(request==PHOTO && capture!=null) capture.delete(); openDraft(dir);
         } catch(Exception e) { message("Could not import photo",e.getMessage()); }
+    }
+    private void importSelection(Intent data) {
+        LinkedHashSet<Uri> selected=new LinkedHashSet<>();
+        if(data!=null) {
+            ClipData clips=data.getClipData();
+            if(clips!=null) for(int i=0;i<clips.getItemCount();i++) { Uri uri=clips.getItemAt(i).getUri(); if(uri!=null)selected.add(uri); }
+            if(data.getData()!=null)selected.add(data.getData());
+        }
+        if(selected.isEmpty()) { message("Photos unavailable","No images were returned."); return; }
+        page("Importing photos","Saving selected photos as separate local drafts. Please keep the app open.");
+        final int version=screenVersion; final String batchId=UUID.randomUUID().toString();
+        io.execute(()->{
+            ArrayList<File> imported=new ArrayList<>(); int failed=0, ungrouped=0;
+            for(Uri uri:selected) {
+                try {
+                    File dir=store.importPhoto(uri);
+                    try { JSONObject draft=store.load(dir); draft.put("importBatch",batchId).put("importOrder",imported.size()); store.save(dir,draft); imported.add(dir); }
+                    catch(Exception e) { ungrouped++; }
+                } catch(Exception e) { failed++; }
+            }
+            final int failures=failed, separate=ungrouped;
+            runOnUiThread(()->{
+                if(isDestroyed() || version!=screenVersion)return;
+                if(imported.isEmpty()) { message("Import not completed","No photos could be added to the group. Check Local drafts for any saved photos, and check that images are readable and under 30 MiB each."); return; }
+                openDraft(imported.get(0));
+                if(failures>0 || separate>0) message("Some photos need attention",imported.size()+" photo(s) added to this group; "+failures+" could not be imported; "+separate+" saved separately. Check Local drafts and available storage.");
+            });
+        });
     }
     private void scanCapture() {
         if(capture==null) { message("Scan failed","No camera image was returned."); return; }
@@ -134,11 +168,25 @@ public final class MainActivity extends Activity {
     }
     private void openDraft(File dir) {
         try {
+            JSONObject nextState=store.load(dir); Bitmap nextOriginal=store.loadBitmap(dir); if(nextOriginal==null) throw new Exception("Original image is missing or unreadable.");
+            if(nextState.optBoolean("projectSaving",false) && !projectSavesInProgress.contains(dir)) { nextState.put("projectSaving",false).put("status","UNCERTAIN — check editable server copy"); store.save(dir,nextState); }
+            if("UPLOADING".equals(nextState.optString("status"))) { nextState.put("status","UNCERTAIN — check gallery before retry"); try { store.save(dir,nextState); } catch(Exception e) { nextOriginal.recycle(); throw e; } }
             if(original!=null&&!original.isRecycled()) original.recycle();
-            current=dir; state=store.load(dir); original=store.loadBitmap(dir); if(original==null) throw new Exception("Original image is missing or unreadable.");
-            if("UPLOADING".equals(state.optString("status"))) { state.put("status","UNCERTAIN — check gallery before retry"); store.save(current,state); }
+            current=dir; state=nextState; original=nextOriginal;
+            draftBatch.clear(); String batch=state.optString("importBatch","");
+            if(!batch.isEmpty()) {
+                HashMap<File,Integer> ordering=new HashMap<>();
+                for(File candidate:store.drafts()) try { JSONObject item=store.load(candidate); if(batch.equals(item.optString("importBatch",""))) {draftBatch.add(candidate);ordering.put(candidate,item.optInt("importOrder",0));} } catch(Exception ignored) { }
+                draftBatch.sort((a,b)->Integer.compare(ordering.get(a),ordering.get(b)));
+            }
             history.clear(); history.add(state.toString()); historyIndex=0; showEditor();
         } catch(Exception e) { message("Cannot open draft",e.getMessage()); }
+    }
+    private void navigateBatch(int direction) {
+        int index=draftBatch.indexOf(current), next=index+direction;
+        if(index<0 || next<0 || next>=draftBatch.size()) return;
+        try { store.save(current,state); } catch(Exception e) { message("Draft not saved","The current photo could not be saved. Please try again before changing photos."); return; }
+        openDraft(draftBatch.get(next));
     }
     private void saveState() { try { store.save(current,state); if(status!=null) status.setText("Draft: "+state.optString("status","LOCAL ONLY")); } catch(Exception e) { message("Draft not saved","Keep the app open and check phone storage. "+e.getMessage()); } }
     private void markEdited() throws Exception {
@@ -155,14 +203,30 @@ public final class MainActivity extends Activity {
     private void put(String key,Object value) { try { state.put(key,value); editor.invalidate(); checkpoint(); } catch(Exception e) { message("Could not update",e.getMessage()); } }
     private void undo(int direction) {
         int target=historyIndex+direction; if(target<0||target>=history.size()) { toast("Nothing to "+(direction<0?"undo":"redo")); return; }
-        try { String uploadStatus=state.optString("status","LOCAL ONLY"); String originalId=state.optString("originalRecordId",""); String editedId=state.optString("editedRecordId","");
+        try { String uploadStatus=state.optString("status","LOCAL ONLY"); String originalId=state.optString("originalRecordId",""); String editedId=state.optString("editedRecordId",""); JSONObject previous=state;
             historyIndex=target; state=new JSONObject(history.get(target)); state.put("status",uploadStatus);
+            for(String key:new String[]{"projectId","projectRevision","projectServer","projectSaving","projectPending","importBatch","importOrder"}) { if(previous.has(key))state.put(key,previous.get(key)); else state.remove(key); }
             if(!originalId.isEmpty())state.put("originalRecordId",originalId); if(!editedId.isEmpty())state.put("editedRecordId",editedId);
             markEdited(); saveState(); showEditor(); } catch(Exception e) { message("Could not restore edit",e.getMessage()); }
     }
 
     private void showEditor() {
         page("Edit photo","Drag the selected overlay. Pinch with two fingers to resize and rotate.");
+        int batchIndex=draftBatch.indexOf(current);
+        if(batchIndex>=0 && draftBatch.size()>1) {
+            TextView swipe=text("Photo "+(batchIndex+1)+" of "+draftBatch.size()+" — swipe here to change photo");
+            swipe.setGravity(Gravity.CENTER); swipe.setBackgroundColor(Color.rgb(235,228,218)); swipe.setContentDescription("Swipe left or right to change photo");
+            final float[] start=new float[2];
+            swipe.setOnTouchListener((v,event)->{
+                if(event.getActionMasked()==MotionEvent.ACTION_DOWN) {start[0]=event.getX();start[1]=event.getY();v.getParent().requestDisallowInterceptTouchEvent(true);return true;}
+                if(event.getActionMasked()==MotionEvent.ACTION_UP) {float dx=event.getX()-start[0],dy=event.getY()-start[1];v.getParent().requestDisallowInterceptTouchEvent(false);if(Math.abs(dx)>=dp(60) && Math.abs(dx)>Math.abs(dy))navigateBatch(dx<0?1:-1);return true;}
+                if(event.getActionMasked()==MotionEvent.ACTION_CANCEL) {v.getParent().requestDisallowInterceptTouchEvent(false);return true;}
+                return true;
+            }); content.addView(swipe,new LinearLayout.LayoutParams(-1,dp(56)));
+            LinearLayout navigation=row();
+            Button previous=button("Previous photo",()->navigateBatch(-1)); previous.setEnabled(batchIndex>0); navigation.addView(previous,new LinearLayout.LayoutParams(0,dp(48),1));
+            Button next=button("Next photo",()->navigateBatch(1)); next.setEnabled(batchIndex<draftBatch.size()-1); navigation.addView(next,new LinearLayout.LayoutParams(0,dp(48),1)); content.addView(navigation);
+        }
         status=text("Draft: "+state.optString("status","LOCAL ONLY")); content.addView(status);
         designField=field("Design ID (optional; leading zeroes kept)",state.optString("design","")); content.addView(designField);
         designField.addTextChangedListener(new TextWatcher() {
@@ -185,13 +249,15 @@ public final class MainActivity extends Activity {
         small(transforms,"Crop",()->new AlertDialog.Builder(this).setTitle("Center crop").setItems(new String[]{"Original","Square 1:1","Portrait 4:5"},(d,i)->{ try { state.put("crop",i==0?0:i==1?1:0.8); editor.rebuild(); checkpoint(); } catch(Exception ignored) { } }).show()); content.addView(transforms);
         LinearLayout undoRow=row(); small(undoRow,"Undo",()->undo(-1)); small(undoRow,"Redo",()->undo(1)); small(undoRow,"Before / after",()->{editor.before=!editor.before;editor.invalidate();}); content.addView(undoRow);
         addButton("Reset edits",()->new AlertDialog.Builder(this).setTitle("Reset edits?").setMessage("The original photo and Design ID will be kept.").setPositiveButton("Reset",(d,w)->{
-            try { String id=state.optString("design",""); String st=state.optString("status","LOCAL ONLY"); state=new JSONObject().put("design",id).put("status",st); checkpoint(); showEditor(); } catch(Exception e) { message("Reset failed",e.getMessage()); }
+            try { JSONObject previous=state; String id=state.optString("design",""); String st=state.optString("status","LOCAL ONLY"); state=new JSONObject().put("design",id).put("status",st); for(String key:new String[]{"projectId","projectRevision","projectServer","projectSaving","projectPending","importBatch","importOrder"})if(previous.has(key))state.put(key,previous.get(key)); checkpoint(); showEditor(); } catch(Exception e) { message("Reset failed",e.getMessage()); }
         }).setNegativeButton("Cancel",null).show());
         slider("Brightness","brightness",-0.5,0.5,0); slider("Contrast","contrast",0,2,1); slider("Saturation","saturation",0,2,1); slider("Warmth","warmth",-1,1,0);
         content.addView(text("Price on an exported photo is a snapshot and does not update your billing price."));
         addButton("Save edited image to phone",()->{ Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/jpeg"); i.putExtra(Intent.EXTRA_TITLE,"gurukripa-photo.jpg"); startActivityForResult(i,EXPORT); });
+        addButton("Save editable photo to server",this::saveEditableProject);
+        content.addView(text("Editable save keeps the original, edited image and layers together on the server."));
         addButton("Upload edited image",()->upload(false)); addButton("Upload original view (sanitized JPEG)",()->upload(true));
-        content.addView(text("Original and edited uploads are separate server records. Draft edits and overlays are stored on this phone."));
+        content.addView(text("The two upload buttons above create separate, non-editable server records."));
         addButton("Back to drafts",this::drafts);
     }
     private void slider(String label,String key,double min,double max,double defaultValue) {
@@ -314,6 +380,65 @@ public final class MainActivity extends Activity {
             }
         });
     }
+    private void saveEditableProject() {
+        final File target=current; final String id,operation,design,revisionAtStart,serverAddress,previousPending; final int baseRevision; final byte[] edited; final JSONObject layers;
+        try {
+            if(projectSavesInProgress.contains(target)) { message("Save in progress","Wait for the current save to finish."); return; }
+            serverAddress=settings.url(); if(serverAddress==null || serverAddress.isEmpty())throw new IllegalArgumentException("Configure the server first.");
+            String existingServer=state.optString("projectServer","");
+            if(!existingServer.isEmpty() && !existingServer.equals(serverAddress))throw new IllegalArgumentException("This draft belongs to a different server. Reopen it from that server to save changes.");
+            id=state.optString("projectId","").isEmpty()?UUID.randomUUID().toString():state.optString("projectId");
+            operation=UUID.randomUUID().toString(); baseRevision=state.optInt("projectRevision",0); design=DesignRules.validate(designField.getText().toString());
+            previousPending=state.optString("projectPending","");
+            revisionAtStart=state.optString("editRevision","");
+            layers=new JSONObject(state.toString());
+            for(String key:new String[]{"status","editRevision","originalRecordId","editedRecordId","importBatch","importOrder","projectId","projectRevision","projectServer","projectSaving","projectPending"})layers.remove(key);
+            layers.put("design",design);
+            Bitmap image=editor.export(); try {edited=DraftStore.jpeg(image);} finally {image.recycle();}
+            state.put("projectId",id).put("projectServer",serverAddress).put("projectSaving",true).put("projectPending",operation);
+            store.save(target,state);
+            projectSavesInProgress.add(target);
+        } catch(Exception e) {message("Cannot save editable photo",e.getMessage());return;}
+        io.execute(()->{
+            try {
+                int actualRevision=baseRevision;
+                if(!previousPending.isEmpty()) {
+                    try { JSONObject remote=api().project(id); int remoteRevision=remote.getInt("revision");
+                        if(previousPending.equals(remote.optString("lastOperation")))actualRevision=remoteRevision;
+                        else if(remoteRevision!=baseRevision)throw new java.io.IOException("Server returned HTTP 409. Server photo changed; reopen it before saving.");
+                    } catch(java.io.IOException e) {if(baseRevision!=0 || e.getMessage()==null || !e.getMessage().contains("HTTP 404"))throw e;}
+                }
+                byte[] originalBytes=null;
+                if(actualRevision==0) try(java.io.InputStream in=new java.io.FileInputStream(new File(target,"original"));java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
+                    byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(out.size()+n>30*1024*1024)throw new java.io.IOException("Original exceeds 30 MiB.");out.write(buffer,0,n);}originalBytes=out.toByteArray();
+                }
+                JSONObject result=api().saveProject(id,operation,actualRevision,design,layers,originalBytes,edited);
+                runOnUiThread(()->{try {JSONObject saved=target.equals(current)&&!isDestroyed()?state:store.load(target);
+                    saved.put("projectRevision",result.getInt("revision")).put("projectSaving",false);saved.remove("projectPending");
+                    boolean changed=!revisionAtStart.equals(saved.optString("editRevision","")); saved.put("status",changed?"LOCAL CHANGES — editable server copy saved":"UPLOADED — editable server copy");
+                    store.save(target,saved); if(target.equals(current)&&!isDestroyed()&&status!=null)status.setText("Draft: "+saved.optString("status"));
+                    if(!isDestroyed())toast("Editable photo saved to server.");
+                }catch(Exception e){if(!isDestroyed())message("Save needs checking","The server accepted the photo, but the local draft could not be updated. Open the server copy before saving again.");}finally{projectSavesInProgress.remove(target);}});
+            } catch(Exception error) {runOnUiThread(()->{try {JSONObject saved=target.equals(current)&&!isDestroyed()?state:store.load(target);saved.put("projectSaving",false).put("status","UNCERTAIN — check editable server copy");store.save(target,saved);if(target.equals(current)&&!isDestroyed()&&status!=null)status.setText("Draft: "+saved.optString("status"));}catch(Exception ignored){}
+                projectSavesInProgress.remove(target);
+                if(!isDestroyed())message("Save not confirmed","Your local draft is preserved. Check or reopen the server copy before saving again; a revision conflict protects newer changes. "+safeError(error));});}
+        });
+    }
+    private void openEditableProject(String id) {
+        final int version=screenVersion; final String serverAddress=settings.url();
+        io.execute(()->{File temporary=null;try {
+            JSONObject project=api().project(id); byte[] originalBytes=api().image(id,false);
+            temporary=File.createTempFile("server-photo-",".tmp",getCacheDir());
+            try(java.io.FileOutputStream out=new java.io.FileOutputStream(temporary)){out.write(originalBytes);}
+            File draft=store.importPhoto(Uri.fromFile(temporary));
+            JSONObject layers=project.getJSONObject("layers"); layers.put("design",project.getJSONObject("photo").optString("designId",""));
+            if(project.getJSONObject("photo").isNull("designId"))layers.put("design","");
+            layers.put("projectId",id).put("projectRevision",project.getInt("revision")).put("projectServer",serverAddress).put("status","UPLOADED — editable server copy");
+            store.save(draft,layers);
+            runOnUiThread(()->{if(version==screenVersion&&!isDestroyed())openDraft(draft);});
+        }catch(Exception e){runOnUiThread(()->{if(version==screenVersion&&!isDestroyed())message("Cannot open editable photo","Older uploads do not have saved editable layers. "+safeError(e));});}
+        finally{if(temporary!=null)temporary.delete();}});
+    }
 
     private void gallery(String search,boolean unlinked,int offset) {
         page("Server gallery","Images are loaded from the configured photo server.");
@@ -353,8 +478,9 @@ public final class MainActivity extends Activity {
         }).setNeutralButton("Move to category",(d,w)->chooseCategory(null,selected->io.execute(()->{
             try { api().assignCategory(id,selected); runOnUiThread(()->{ toast("Photo category updated."); if(refresh!=null)refresh.run(); }); }
             catch(Exception e) { runOnUiThread(()->message("Could not move photo",safeError(e))); }
-        }))).setNegativeButton("Close",null).create(); dialog.show();
-        io.execute(()->{ try { byte[] bytes=api().image(id,false); BitmapFactory.Options bounds=new BitmapFactory.Options(); bounds.inJustDecodeBounds=true; BitmapFactory.decodeByteArray(bytes,0,bytes.length,bounds);
+        }))).setNegativeButton("Close",null).create();
+        box.addView(button("Open editable server photo",()->{dialog.dismiss();openEditableProject(id);})); dialog.show();
+        io.execute(()->{ try { byte[] bytes; try {bytes=api().editedImage(id);} catch(java.io.IOException error) {if(error.getMessage()==null || !error.getMessage().contains("HTTP 404"))throw error;bytes=api().image(id,false);} BitmapFactory.Options bounds=new BitmapFactory.Options(); bounds.inJustDecodeBounds=true; BitmapFactory.decodeByteArray(bytes,0,bytes.length,bounds);
             BitmapFactory.Options options=new BitmapFactory.Options(); options.inSampleSize=1; while(bounds.outWidth/options.inSampleSize>2048||bounds.outHeight/options.inSampleSize>2048) options.inSampleSize*=2;
             Bitmap b=BitmapFactory.decodeByteArray(bytes,0,bytes.length,options); runOnUiThread(()->{if(dialog.isShowing())preview.setImageBitmap(b);});
         } catch(Exception e) {runOnUiThread(()->{if(dialog.isShowing())toast("Original photo could not be loaded.");});} });
