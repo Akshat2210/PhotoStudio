@@ -78,12 +78,15 @@ Send `Authorization: Bearer <token>` on every `/api` request. JSON responses use
 | `DELETE /api/categories/{id}` | Delete an empty category; photos and subcategories must first be moved. |
 | `PUT /api/photos/{id}/category` | Assign or move a photo using `{ "categoryId": "..." }`; use null to remove its category. |
 | `PUT /api/projects/{id}` | Save an editable photo project as multipart data: `operation` UUID, expected `revision` (0 for creation), `designId`, JSON `layers`, `edited`, and `original` on creation. The ID is a client-generated UUID. Reusing an operation ID with the same payload is safe; stale updates return 409. |
+| `GET /api/projects/{id}/operations/{operation}` | Check a save ID: `committed` includes its revision and current project revision; `unknown` means no completed save is recorded. |
 | `GET /api/photos/{id}/project` | Retrieve saved layers and revision for an editable photo. |
 | `GET /api/photos/{id}/edited` | Retrieve the current edited image for an editable photo. The existing original endpoint returns the unchanged original. |
 
 Category tables are created automatically at server startup without changing existing photo records or files. Existing photos start uncategorized. Stop the server and back up the entire storage folder before updating; restart the updated server before using categories in the Android app.
 
 Editable project tables are also created at startup. Existing separate photo uploads remain unchanged and do not acquire editable layers automatically. Project originals may be up to 30 MiB; edited images up to 12 MiB. Keep backups of the complete storage folder; a sudden shutdown may leave unused project files that must be investigated before cleanup.
+
+Editable saves record completed operation IDs in SQLite. The Android app retains the same save ID and exact pending snapshot until confirmed, so a retry can check whether it already succeeded. First-save attempts use unique storage directories; existing interrupted folders are preserved, not overwritten or deleted. Restart the updated server before using the updated app. Keep only one server process running for a storage folder. A backup and restore test are still required; recovery has not been verified for every hardware power-loss scenario.
 
 Uploads allow one JPEG, PNG or WebP image, up to 12 MiB and 40 million pixels. The server inspects and decodes the image rather than trusting the supplied filename or MIME type. Design IDs are optional text up to 50 characters, so leading zeroes are retained. Uploads get random server-generated IDs and filenames. Existing photos are never replaced by an upload. A retry after a lost response can create a second photo; automatic deduplication is not implemented.
 

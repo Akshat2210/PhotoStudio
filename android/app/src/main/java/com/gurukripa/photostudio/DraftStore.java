@@ -47,6 +47,21 @@ final class DraftStore {
         try { out=file.startWrite(); out.write(json.toString().getBytes("UTF-8")); file.finishWrite(out); }
         catch(Exception e) { if(out!=null) file.failWrite(out); throw e; }
     }
+    private AtomicFile pendingImage(File dir,String operation) {
+        if(operation==null || !operation.matches("[a-fA-F0-9-]{36}"))throw new IllegalArgumentException("Invalid save ID.");
+        return new AtomicFile(new File(dir,"pending-"+operation+".jpg"));
+    }
+    void savePendingImage(File dir,String operation,byte[] bytes) throws Exception {
+        AtomicFile file=pendingImage(dir,operation); FileOutputStream out=null;
+        try {out=file.startWrite();out.write(bytes);file.finishWrite(out);}
+        catch(Exception e){if(out!=null)file.failWrite(out);throw e;}
+    }
+    byte[] loadPendingImage(File dir,String operation) throws Exception {
+        try(FileInputStream in=pendingImage(dir,operation).openRead();ByteArrayOutputStream out=new ByteArrayOutputStream()) {
+            byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(out.size()+n>12*1024*1024)throw new IllegalStateException("Pending image is too large.");out.write(buffer,0,n);}return out.toByteArray();
+        }
+    }
+    void removePendingImage(File dir,String operation) { pendingImage(dir,operation).delete(); }
     Bitmap loadBitmap(File dir) throws Exception {
         File original=new File(dir,"original");
         BitmapFactory.Options bounds=new BitmapFactory.Options(); bounds.inJustDecodeBounds=true; BitmapFactory.decodeFile(original.getPath(),bounds);

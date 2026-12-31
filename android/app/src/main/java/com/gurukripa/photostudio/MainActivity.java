@@ -205,7 +205,7 @@ public final class MainActivity extends Activity {
         int target=historyIndex+direction; if(target<0||target>=history.size()) { toast("Nothing to "+(direction<0?"undo":"redo")); return; }
         try { String uploadStatus=state.optString("status","LOCAL ONLY"); String originalId=state.optString("originalRecordId",""); String editedId=state.optString("editedRecordId",""); JSONObject previous=state;
             historyIndex=target; state=new JSONObject(history.get(target)); state.put("status",uploadStatus);
-            for(String key:new String[]{"projectId","projectRevision","projectServer","projectSaving","projectPending","importBatch","importOrder"}) { if(previous.has(key))state.put(key,previous.get(key)); else state.remove(key); }
+            for(String key:new String[]{"projectId","projectRevision","projectServer","projectSaving","projectPending","projectPendingData","importBatch","importOrder"}) { if(previous.has(key))state.put(key,previous.get(key)); else state.remove(key); }
             if(!originalId.isEmpty())state.put("originalRecordId",originalId); if(!editedId.isEmpty())state.put("editedRecordId",editedId);
             markEdited(); saveState(); showEditor(); } catch(Exception e) { message("Could not restore edit",e.getMessage()); }
     }
@@ -249,7 +249,7 @@ public final class MainActivity extends Activity {
         small(transforms,"Crop",()->new AlertDialog.Builder(this).setTitle("Center crop").setItems(new String[]{"Original","Square 1:1","Portrait 4:5"},(d,i)->{ try { state.put("crop",i==0?0:i==1?1:0.8); editor.rebuild(); checkpoint(); } catch(Exception ignored) { } }).show()); content.addView(transforms);
         LinearLayout undoRow=row(); small(undoRow,"Undo",()->undo(-1)); small(undoRow,"Redo",()->undo(1)); small(undoRow,"Before / after",()->{editor.before=!editor.before;editor.invalidate();}); content.addView(undoRow);
         addButton("Reset edits",()->new AlertDialog.Builder(this).setTitle("Reset edits?").setMessage("The original photo and Design ID will be kept.").setPositiveButton("Reset",(d,w)->{
-            try { JSONObject previous=state; String id=state.optString("design",""); String st=state.optString("status","LOCAL ONLY"); state=new JSONObject().put("design",id).put("status",st); for(String key:new String[]{"projectId","projectRevision","projectServer","projectSaving","projectPending","importBatch","importOrder"})if(previous.has(key))state.put(key,previous.get(key)); checkpoint(); showEditor(); } catch(Exception e) { message("Reset failed",e.getMessage()); }
+            try { JSONObject previous=state; String id=state.optString("design",""); String st=state.optString("status","LOCAL ONLY"); state=new JSONObject().put("design",id).put("status",st); for(String key:new String[]{"projectId","projectRevision","projectServer","projectSaving","projectPending","projectPendingData","importBatch","importOrder"})if(previous.has(key))state.put(key,previous.get(key)); checkpoint(); showEditor(); } catch(Exception e) { message("Reset failed",e.getMessage()); }
         }).setNegativeButton("Cancel",null).show());
         slider("Brightness","brightness",-0.5,0.5,0); slider("Contrast","contrast",0,2,1); slider("Saturation","saturation",0,2,1); slider("Warmth","warmth",-1,1,0);
         content.addView(text("Price on an exported photo is a snapshot and does not update your billing price."));
@@ -381,47 +381,55 @@ public final class MainActivity extends Activity {
         });
     }
     private void saveEditableProject() {
-        final File target=current; final String id,operation,design,revisionAtStart,serverAddress,previousPending; final int baseRevision; final byte[] edited; final JSONObject layers;
+        final File target=current; final String id,operation; final JSONObject pending; final PhotoApi client;
         try {
             if(projectSavesInProgress.contains(target)) { message("Save in progress","Wait for the current save to finish."); return; }
-            serverAddress=settings.url(); if(serverAddress==null || serverAddress.isEmpty())throw new IllegalArgumentException("Configure the server first.");
+            String serverAddress=settings.url(); if(serverAddress==null || serverAddress.isEmpty())throw new IllegalArgumentException("Configure the server first.");
             String existingServer=state.optString("projectServer","");
             if(!existingServer.isEmpty() && !existingServer.equals(serverAddress))throw new IllegalArgumentException("This draft belongs to a different server. Reopen it from that server to save changes.");
+            client=new PhotoApi(serverAddress,settings.token());
             id=state.optString("projectId","").isEmpty()?UUID.randomUUID().toString():state.optString("projectId");
-            operation=UUID.randomUUID().toString(); baseRevision=state.optInt("projectRevision",0); design=DesignRules.validate(designField.getText().toString());
-            previousPending=state.optString("projectPending","");
-            revisionAtStart=state.optString("editRevision","");
-            layers=new JSONObject(state.toString());
-            for(String key:new String[]{"status","editRevision","originalRecordId","editedRecordId","importBatch","importOrder","projectId","projectRevision","projectServer","projectSaving","projectPending"})layers.remove(key);
-            layers.put("design",design);
-            Bitmap image=editor.export(); try {edited=DraftStore.jpeg(image);} finally {image.recycle();}
+            String previous=state.optString("projectPending","");
+            if(previous.isEmpty()) {
+                operation=UUID.randomUUID().toString(); String design=DesignRules.validate(designField.getText().toString());
+                JSONObject layers=new JSONObject(state.toString());
+                for(String key:new String[]{"status","editRevision","originalRecordId","editedRecordId","importBatch","importOrder","projectId","projectRevision","projectServer","projectSaving","projectPending","projectPendingData"})layers.remove(key);
+                layers.put("design",design);
+                Bitmap image=editor.export(); byte[] edited; try {edited=DraftStore.jpeg(image);} finally {image.recycle();}
+                store.savePendingImage(target,operation,edited);
+                pending=new JSONObject().put("revision",state.optInt("projectRevision",0)).put("design",design).put("layers",layers).put("editRevision",state.optString("editRevision",""));
+                state.put("projectPendingData",pending);
+            } else {
+                operation=previous; JSONObject stored=state.optJSONObject("projectPendingData"); pending=stored==null?null:new JSONObject(stored.toString());
+            }
             state.put("projectId",id).put("projectServer",serverAddress).put("projectSaving",true).put("projectPending",operation);
             store.save(target,state);
             projectSavesInProgress.add(target);
         } catch(Exception e) {message("Cannot save editable photo",e.getMessage());return;}
         io.execute(()->{
             try {
-                int actualRevision=baseRevision;
-                if(!previousPending.isEmpty()) {
-                    try { JSONObject remote=api().project(id); int remoteRevision=remote.getInt("revision");
-                        if(previousPending.equals(remote.optString("lastOperation")))actualRevision=remoteRevision;
-                        else if(remoteRevision!=baseRevision)throw new java.io.IOException("Server returned HTTP 409. Server photo changed; reopen it before saving.");
-                    } catch(java.io.IOException e) {if(baseRevision!=0 || e.getMessage()==null || !e.getMessage().contains("HTTP 404"))throw e;}
-                }
-                byte[] originalBytes=null;
-                if(actualRevision==0) try(java.io.InputStream in=new java.io.FileInputStream(new File(target,"original"));java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
-                    byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(out.size()+n>30*1024*1024)throw new java.io.IOException("Original exceeds 30 MiB.");out.write(buffer,0,n);}originalBytes=out.toByteArray();
-                }
-                JSONObject result=api().saveProject(id,operation,actualRevision,design,layers,originalBytes,edited);
+                JSONObject confirmation=client.projectOperation(id,operation);
+                if("unknown".equals(confirmation.optString("status"))) {
+                    if(pending==null)throw new java.io.IOException("This older pending save has no saved upload snapshot. Check the server copy and keep this draft.");
+                    int baseRevision=pending.getInt("revision"); byte[] originalBytes=null;
+                    if(baseRevision==0) try(java.io.InputStream in=new java.io.FileInputStream(new File(target,"original"));java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
+                        byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(out.size()+n>30*1024*1024)throw new java.io.IOException("Original exceeds 30 MiB.");out.write(buffer,0,n);}originalBytes=out.toByteArray();
+                    }
+                    confirmation=client.saveProject(id,operation,baseRevision,pending.getString("design"),pending.getJSONObject("layers"),originalBytes,store.loadPendingImage(target,operation));
+                } else if(!"committed".equals(confirmation.optString("status")))throw new java.io.IOException("Unrecognized save status.");
+                final int confirmedRevision=confirmation.getInt("revision"), currentRevision=confirmation.optInt("currentRevision",confirmedRevision);
                 runOnUiThread(()->{try {JSONObject saved=target.equals(current)&&!isDestroyed()?state:store.load(target);
-                    saved.put("projectRevision",result.getInt("revision")).put("projectSaving",false);saved.remove("projectPending");
-                    boolean changed=!revisionAtStart.equals(saved.optString("editRevision","")); saved.put("status",changed?"LOCAL CHANGES — editable server copy saved":"UPLOADED — editable server copy");
-                    store.save(target,saved); if(target.equals(current)&&!isDestroyed()&&status!=null)status.setText("Draft: "+saved.optString("status"));
-                    if(!isDestroyed())toast("Editable photo saved to server.");
+                    boolean changed=pending==null || !pending.optString("editRevision","").equals(saved.optString("editRevision",""));
+                    String nextStatus=currentRevision>confirmedRevision?"LOCAL CHANGES — server has a newer version":changed?"LOCAL CHANGES — earlier save confirmed":"UPLOADED — editable server copy";
+                    JSONObject updated=new JSONObject(saved.toString()).put("projectRevision",confirmedRevision).put("projectSaving",false).put("status",nextStatus);
+                    updated.remove("projectPending"); updated.remove("projectPendingData"); store.save(target,updated);
+                    saved.put("projectRevision",confirmedRevision).put("projectSaving",false).put("status",nextStatus);saved.remove("projectPending");saved.remove("projectPendingData");
+                    store.removePendingImage(target,operation); if(target.equals(current)&&!isDestroyed()&&status!=null)status.setText("Draft: "+nextStatus);
+                    if(!isDestroyed()) { if(currentRevision>confirmedRevision)message("Server has a newer version","Your earlier save was confirmed, but the server has a newer edit. Your local draft is kept; review both before saving again."); else if(changed)message("Earlier save confirmed","Your newer changes are kept in this draft. Save again to upload them."); else toast("Editable photo saved to server."); }
                 }catch(Exception e){if(!isDestroyed())message("Save needs checking","The server accepted the photo, but the local draft could not be updated. Open the server copy before saving again.");}finally{projectSavesInProgress.remove(target);}});
             } catch(Exception error) {runOnUiThread(()->{try {JSONObject saved=target.equals(current)&&!isDestroyed()?state:store.load(target);saved.put("projectSaving",false).put("status","UNCERTAIN — check editable server copy");store.save(target,saved);if(target.equals(current)&&!isDestroyed()&&status!=null)status.setText("Draft: "+saved.optString("status"));}catch(Exception ignored){}
                 projectSavesInProgress.remove(target);
-                if(!isDestroyed())message("Save not confirmed","Your local draft is preserved. Check or reopen the server copy before saving again; a revision conflict protects newer changes. "+safeError(error));});}
+                if(!isDestroyed())message("Save not confirmed","Your local draft and pending save are preserved. Try saving again to check or resume the same save. "+safeError(error));});}
         });
     }
     private void openEditableProject(String id) {

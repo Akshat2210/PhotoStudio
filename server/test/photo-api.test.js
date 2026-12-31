@@ -1,6 +1,6 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -159,6 +159,12 @@ test('editable projects preserve originals and layers and reject stale updates',
   assert.deepEqual(Buffer.from(await (await request(`/api/photos/${id}/original`)).arrayBuffer()), original);
   assert.deepEqual(Buffer.from(await (await request(`/api/photos/${id}/edited`)).arrayBuffer()), replacement);
   assert.equal((await request(`/api/photos/${id}/thumbnail`)).status, 200);
+  const firstStatus = await (await request(`/api/projects/${id}/operations/${firstOp}`)).json();
+  assert.equal(firstStatus.revision, 1); assert.equal(firstStatus.currentRevision, 2);
+  response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(0, firstOp, { price: '100', qrPrefix: 'ID:' }, edited, original) });
+  assert.equal(response.status, 200); assert.equal((await response.json()).revision, 1);
+  assert.equal((await (await request(`/api/photos/${id}/project`)).json()).revision, 2);
+  assert.equal((await (await request(`/api/projects/${id}/operations/${randomUUID()}`)).json()).status, 'unknown');
   const competing = await Promise.all([
     request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(2, randomUUID(), { price: '300' }, edited) }),
     request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(2, randomUUID(), { price: '400' }, replacement) }),
@@ -169,7 +175,24 @@ test('editable projects preserve originals and layers and reject stale updates',
   assert.equal((await request(`/api/photos/${id}/edited`)).status, 200);
   const relink = await request(`/api/photos/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ designId: '00018' }) });
   assert.equal(relink.status, 200);
+  const statusAfterRelink = await (await request(`/api/projects/${id}/operations/${secondOp}`)).json();
+  assert.equal(statusAfterRelink.revision, 2); assert.equal(statusAfterRelink.currentRevision, 4);
   response = await request(`/api/projects/${id}`, { method: 'PUT', body: projectForm(3, randomUUID(), { price: 'outdated design' }, edited) });
   assert.equal(response.status, 409);
   assert.equal((await (await request(`/api/photos/${id}/project`)).json()).photo.designId, '00018');
+});
+
+test('first-save retry preserves an interrupted photo directory', async () => {
+  const id = randomUUID(), operation = randomUUID();
+  const orphan = path.join(directory, 'photos', id);
+  await mkdir(orphan); await writeFile(path.join(orphan, 'unconfirmed-original'), 'keep this file');
+  await stop(); await start();
+  const image = await sharp({ create: { width: 3, height: 3, channels: 3, background: 'red' } }).png().toBuffer();
+  const data = new FormData(); data.append('revision', '0'); data.append('operation', operation);
+  data.append('designId', 'recover'); data.append('layers', '{}');
+  data.append('original', new Blob([image]), 'original.png'); data.append('edited', new Blob([image]), 'edited.png');
+  const response = await request(`/api/projects/${id}`, { method: 'PUT', body: data });
+  assert.equal(response.status, 201);
+  assert.equal(await readFile(path.join(orphan, 'unconfirmed-original'), 'utf8'), 'keep this file');
+  assert.equal((await (await request(`/api/projects/${id}/operations/${operation}`)).json()).revision, 1);
 });

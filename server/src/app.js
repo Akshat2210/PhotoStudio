@@ -74,6 +74,13 @@ export async function createPhotoApp({ storageDir, token }) {
       photo_id TEXT PRIMARY KEY REFERENCES photos(id) ON DELETE RESTRICT,
       revision INTEGER NOT NULL, layers TEXT NOT NULL, edited_file TEXT NOT NULL,
       thumbnail_file TEXT NOT NULL, last_operation TEXT NOT NULL, operation_hash TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS photo_project_operations (
+      operation_id TEXT PRIMARY KEY, photo_id TEXT NOT NULL REFERENCES photos(id),
+      operation_hash TEXT NOT NULL, revision INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS photo_project_storage (
+      photo_id TEXT PRIMARY KEY REFERENCES photos(id), directory_name TEXT NOT NULL UNIQUE
     );`);
   const insert = db.prepare('INSERT INTO photos (id,design_id,created_at,width,height,original_bytes,mime_type,extension) VALUES (?,?,?,?,?,?,?,?)');
   const find = db.prepare('SELECT * FROM photos WHERE id=?');
@@ -219,6 +226,18 @@ export async function createPhotoApp({ storageDir, token }) {
   }
   const projectUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 2, fields: 4, parts: 6, fieldSize: 256 * 1024 } });
   const findProject = db.prepare('SELECT * FROM photo_projects WHERE photo_id=?');
+  const findOperation = db.prepare('SELECT * FROM photo_project_operations WHERE operation_id=?');
+  const findStorage = db.prepare('SELECT directory_name FROM photo_project_storage WHERE photo_id=?');
+  const photoDir = id => path.join(imagesDir, findStorage.get(id)?.directory_name || id);
+  const activeProjectSaves = new Set();
+  app.get('/api/projects/:id/operations/:operation', (req, res) => {
+    const id = req.params.id.toLowerCase(), operation = req.params.operation.toLowerCase();
+    if (!UUID.test(id) || !UUID.test(operation)) throw new ApiError(404, 'OPERATION_NOT_FOUND', 'Save operation not found.');
+    const record = findOperation.get(operation), project = findProject.get(id);
+    if (record && record.photo_id === id) return res.json({ status: 'committed', revision: record.revision, currentRevision: project.revision });
+    if (!record && project?.last_operation === operation && /^[a-f0-9]{64}$/.test(project.operation_hash)) return res.json({ status: 'committed', revision: project.revision, currentRevision: project.revision });
+    res.json({ status: 'unknown' });
+  });
   app.get('/api/photos/:id/project', (req, res) => {
     const photo = getPhoto(req), project = findProject.get(photo.id);
     if (!project) throw new ApiError(404, 'NO_PROJECT', 'This photo has no editable layers.');
@@ -232,8 +251,11 @@ export async function createPhotoApp({ storageDir, token }) {
   }, projectUpload.fields([{ name: 'original', maxCount: 1 }, { name: 'edited', maxCount: 1 }]), async (req, res) => {
     const id = req.params.id.toLowerCase();
     if (!UUID.test(id)) throw new ApiError(400, 'INVALID_PROJECT', 'Invalid project ID.');
+    if (activeProjectSaves.has(id)) throw new ApiError(409, 'SAVE_IN_PROGRESS', 'A save for this photo is still in progress. Try again shortly.');
+    activeProjectSaves.add(id);
+    try {
     if (Object.keys(req.body).some(key => !['layers', 'designId', 'revision', 'operation'].includes(key))) throw new ApiError(400, 'INVALID_FIELD', 'Invalid project field.');
-    const operation = req.body.operation;
+    const operation = typeof req.body.operation === 'string' ? req.body.operation.toLowerCase() : req.body.operation;
     if (typeof operation !== 'string' || !UUID.test(operation)) throw new ApiError(400, 'INVALID_OPERATION', 'Invalid operation ID.');
     if (!/^\d+$/.test(req.body.revision || '') || !Number.isSafeInteger(Number(req.body.revision))) throw new ApiError(400, 'INVALID_REVISION', 'Invalid revision.');
     const revision = Number(req.body.revision), designId = textDesignId(req.body.designId);
@@ -244,6 +266,11 @@ export async function createPhotoApp({ storageDir, token }) {
     if (!edited || edited.size > MAX_FILE_BYTES || (revision === 0 && !original)) throw new ApiError(400, 'INVALID_PROJECT_FILES', 'An edited image and an original for new projects are required.');
     const operationHash = createHash('sha256').update(JSON.stringify([revision, designId, layers])).update(edited.buffer).update(original?.buffer || Buffer.alloc(0)).digest('hex');
     const existing = findProject.get(id);
+    const completed = findOperation.get(operation);
+    if (completed) {
+      if (completed.photo_id !== id || completed.operation_hash !== operationHash) throw new ApiError(409, 'OPERATION_CONFLICT', 'This operation ID was used for different content.');
+      return res.json({ photo: publicPhoto(find.get(id)), revision: completed.revision, currentRevision: existing.revision });
+    }
     if (existing?.last_operation === operation) {
       if (existing.operation_hash !== operationHash) throw new ApiError(409, 'OPERATION_CONFLICT', 'This operation ID was used for different content.');
       return res.json({ photo: publicPhoto(find.get(id)), revision: existing.revision });
@@ -262,14 +289,19 @@ export async function createPhotoApp({ storageDir, token }) {
         await sharp(original.buffer, { limitInputPixels: MAX_PIXELS, failOn: 'warning' }).stats();
       }
     } catch { throw new ApiError(415, 'INVALID_IMAGE', 'Project images must be valid single JPEG, PNG or WebP images.'); }
-    const dir = path.join(imagesDir, id), next = revision + 1;
-    const editedFile = `edited-${operation}.${FORMAT[meta.format][0]}`, thumbFile = `thumb-${operation}.webp`;
+    const directoryName = existing ? null : `project-${id}-${randomUUID()}`;
+    const dir = existing ? photoDir(id) : path.join(imagesDir, directoryName), next = revision + 1;
+    const attempt = randomUUID();
+    const editedFile = `edited-${operation}-${attempt}.${FORMAT[meta.format][0]}`, thumbFile = `thumb-${operation}-${attempt}.webp`;
     let madeDir = false, saved = false, wroteEdited = false, wroteThumb = false;
     try {
-      if (!existing) { await mkdir(dir); madeDir = true; await writeFile(path.join(dir, `original.${FORMAT[originalMeta.format][0]}`), original.buffer, { flag: 'wx' }); }
-      await writeFile(path.join(dir, editedFile), edited.buffer, { flag: 'wx' });
+      if (!existing) {
+        await mkdir(dir);
+        madeDir = true; await writeFile(path.join(dir, `original.${FORMAT[originalMeta.format][0]}`), original.buffer, { flag: 'wx', flush: true });
+      }
+      await writeFile(path.join(dir, editedFile), edited.buffer, { flag: 'wx', flush: true });
       wroteEdited = true;
-      await writeFile(path.join(dir, thumbFile), editedThumb, { flag: 'wx' });
+      await writeFile(path.join(dir, thumbFile), editedThumb, { flag: 'wx', flush: true });
       wroteThumb = true;
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -277,11 +309,13 @@ export async function createPhotoApp({ storageDir, token }) {
         if ((current?.revision || 0) !== revision) throw new ApiError(409, 'REVISION_CONFLICT', 'The server photo changed. Open it again before saving.');
         if (!existing) {
           insert.run(id, designId, new Date().toISOString(), originalMeta.width, originalMeta.height, original.size, FORMAT[originalMeta.format][1], FORMAT[originalMeta.format][0]);
+          db.prepare('INSERT INTO photo_project_storage(photo_id,directory_name) VALUES (?,?)').run(id, directoryName);
           db.prepare('INSERT INTO photo_projects VALUES (?,?,?,?,?,?,?)').run(id, next, JSON.stringify(layers), editedFile, thumbFile, operation, operationHash);
         } else {
           db.prepare('UPDATE photos SET design_id=? WHERE id=?').run(designId, id);
           db.prepare('UPDATE photo_projects SET revision=?,layers=?,edited_file=?,thumbnail_file=?,last_operation=?,operation_hash=? WHERE photo_id=?').run(next, JSON.stringify(layers), editedFile, thumbFile, operation, operationHash, id);
         }
+        db.prepare('INSERT INTO photo_project_operations(operation_id,photo_id,operation_hash,revision) VALUES (?,?,?,?)').run(operation, id, operationHash, next);
         db.exec('COMMIT'); saved = true;
       } catch (error) { db.exec('ROLLBACK'); throw error; }
     } finally {
@@ -295,6 +329,7 @@ export async function createPhotoApp({ storageDir, token }) {
       await rm(path.join(dir, existing.thumbnail_file), { force: true }).catch(() => {});
     }
     res.status(existing ? 200 : 201).json({ photo: publicPhoto(find.get(id)), revision: next });
+    } finally { activeProjectSaves.delete(id); }
   });
   app.get('/api/photos/:id', (req, res) => res.json({ photo: publicPhoto(getPhoto(req)) }));
   app.put('/api/photos/:id/category', json, (req, res) => {
@@ -323,21 +358,21 @@ export async function createPhotoApp({ storageDir, token }) {
   });
   app.get('/api/photos/:id/original', (req, res, next) => {
     const row = getPhoto(req);
-    res.type(row.mime_type).sendFile(path.join(imagesDir, row.id, `original.${row.extension}`), error => {
+    res.type(row.mime_type).sendFile(path.join(photoDir(row.id), `original.${row.extension}`), error => {
       if (error && !res.headersSent) next(new ApiError(404, 'FILE_UNAVAILABLE', 'The original photo is unavailable.'));
     });
   });
   app.get('/api/photos/:id/thumbnail', (req, res, next) => {
     const row = getPhoto(req);
     const project = findProject.get(row.id);
-    res.type('image/webp').sendFile(path.join(imagesDir, row.id, project ? project.thumbnail_file : 'thumbnail.webp'), error => {
+    res.type('image/webp').sendFile(path.join(photoDir(row.id), project ? project.thumbnail_file : 'thumbnail.webp'), error => {
       if (error && !res.headersSent) next(new ApiError(404, 'FILE_UNAVAILABLE', 'The thumbnail is unavailable.'));
     });
   });
   app.get('/api/photos/:id/edited', (req, res, next) => {
     const row = getPhoto(req), project = findProject.get(row.id);
     if (!project) throw new ApiError(404, 'NO_PROJECT', 'This photo has no edited copy.');
-    res.sendFile(path.join(imagesDir, row.id, project.edited_file), error => { if (error && !res.headersSent) next(new ApiError(404, 'FILE_UNAVAILABLE', 'The edited photo is unavailable.')); });
+    res.sendFile(path.join(photoDir(row.id), project.edited_file), error => { if (error && !res.headersSent) next(new ApiError(404, 'FILE_UNAVAILABLE', 'The edited photo is unavailable.')); });
   });
   app.use((req, res) => res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Endpoint not found.' } }));
   app.use((error, _req, res, _next) => {

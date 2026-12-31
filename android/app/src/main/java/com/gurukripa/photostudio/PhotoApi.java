@@ -76,6 +76,10 @@ final class PhotoApi {
         if(!id.matches("[a-fA-F0-9-]{36}"))throw new IOException("Invalid photo identifier.");
         return new JSONObject(new String(response(connection("/api/photos/"+id+"/project","GET"),512*1024),StandardCharsets.UTF_8));
     }
+    JSONObject projectOperation(String id,String operation) throws Exception {
+        if(!id.matches("[a-fA-F0-9-]{36}") || !operation.matches("[a-fA-F0-9-]{36}"))throw new IOException("Invalid save identifier.");
+        return new JSONObject(new String(response(connection("/api/projects/"+id+"/operations/"+operation,"GET"),64*1024),StandardCharsets.UTF_8));
+    }
     byte[] editedImage(String id) throws Exception {
         if(!id.matches("[a-fA-F0-9-]{36}"))throw new IOException("Invalid photo identifier.");
         return response(connection("/api/photos/"+id+"/edited","GET"),MAX_UPLOAD+1024);

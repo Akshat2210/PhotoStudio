@@ -32,4 +32,20 @@ public class DraftStoreInstrumentedTest {
         try { byte[] bytes=DraftStore.jpeg(photo); assertTrue(bytes.length>0); assertTrue(bytes.length<=12*1024*1024); }
         finally { photo.recycle(); }
     }
+    @Test public void pendingSaveAndExactImageSurviveStoreRecreation() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getTargetContext(); DraftStore first=new DraftStore(context);
+        File dir=new File(first.root,"pending-test-"+UUID.randomUUID()); assertTrue(dir.mkdir()); String operation=UUID.randomUUID().toString();
+        byte[] edited=new byte[]{1,2,3,4};
+        try {
+            first.savePendingImage(dir,operation,edited);
+            first.save(dir,new JSONObject().put("projectPending",operation).put("projectPendingData",new JSONObject().put("revision",1).put("design","00017")));
+            DraftStore restored=new DraftStore(context);
+            assertArrayEquals(edited,restored.loadPendingImage(dir,operation));
+            assertEquals(operation,restored.load(dir).getString("projectPending"));
+            assertEquals("00017",restored.load(dir).getJSONObject("projectPendingData").getString("design"));
+            restored.removePendingImage(dir,operation);
+        } finally {
+            first.removePendingImage(dir,operation); new File(dir,"draft.json").delete(); new File(dir,"draft.json.bak").delete(); dir.delete();
+        }
+    }
 }
