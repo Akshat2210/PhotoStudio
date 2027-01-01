@@ -81,12 +81,42 @@ export async function createPhotoApp({ storageDir, token }) {
     );
     CREATE TABLE IF NOT EXISTS photo_project_storage (
       photo_id TEXT PRIMARY KEY REFERENCES photos(id), directory_name TEXT NOT NULL UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS designs (id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS design_qr_codes (
+      code TEXT PRIMARY KEY, design_id TEXT NOT NULL REFERENCES designs(id),
+      is_default INTEGER NOT NULL CHECK(is_default IN (0,1))
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS design_one_default_qr ON design_qr_codes(design_id) WHERE is_default=1;
+    CREATE TABLE IF NOT EXISTS legacy_qr_aliases (
+      code TEXT NOT NULL, design_id TEXT NOT NULL, PRIMARY KEY(code, design_id)
     );`);
   const insert = db.prepare('INSERT INTO photos (id,design_id,created_at,width,height,original_bytes,mime_type,extension) VALUES (?,?,?,?,?,?,?,?)');
   const find = db.prepare('SELECT * FROM photos WHERE id=?');
   const setDesign = db.prepare('UPDATE photos SET design_id=? WHERE id=?');
   const listAll = db.prepare('SELECT * FROM photos ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?');
   const listDesign = db.prepare('SELECT * FROM photos WHERE design_id=? ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?');
+  function ensureDesign(id) {
+    if (id === null) return;
+    const defaultCode = `${id}_default`;
+    const owner = db.prepare('SELECT design_id FROM design_qr_codes WHERE code=?').get(defaultCode);
+    if (owner && owner.design_id !== id) throw new ApiError(409, 'QR_CODE_CONFLICT', 'The default QR code already belongs to another design.');
+    db.prepare('INSERT OR IGNORE INTO designs(id) VALUES (?)').run(id);
+    db.prepare('INSERT OR IGNORE INTO design_qr_codes(code,design_id,is_default) VALUES (?,?,1)').run(defaultCode,id);
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of db.prepare('SELECT DISTINCT design_id FROM photos WHERE design_id IS NOT NULL').all()) ensureDesign(row.design_id);
+    for (const row of db.prepare('SELECT layers FROM photo_projects').all()) {
+      let data; try { data = JSON.parse(row.layers); } catch { continue; }
+      if (data && data.showQr && !Object.hasOwn(data,'qrValue') && typeof data.design === 'string' && data.design.trim()) {
+        let id; try { id = textDesignId(data.design); } catch { continue; }
+        const prefix = typeof data.qrPrefix === 'string' ? data.qrPrefix : '';
+        db.prepare('INSERT OR IGNORE INTO legacy_qr_aliases(code,design_id) VALUES (?,?)').run(prefix + id,id);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); db.close(); throw error; }
 
   const app = express();
   app.disable('x-powered-by');
@@ -126,6 +156,57 @@ export async function createPhotoApp({ storageDir, token }) {
     }
   }
   const json = express.json({ limit: '8kb', strict: true });
+  function qrCode(value) {
+    if (typeof value !== 'string' || !value.trim() || [...value].length > 160 || /[\x00-\x1f\x7f]/.test(value)) throw new ApiError(400, 'INVALID_QR_CODE', 'QR code must be 1 to 160 characters without control characters.');
+    return value;
+  }
+  function registerQr(id, value) {
+    const code = qrCode(value); ensureDesign(id);
+    const owner = db.prepare('SELECT design_id,is_default FROM design_qr_codes WHERE code=?').get(code);
+    if (owner && owner.design_id !== id) throw new ApiError(409, 'QR_CODE_CONFLICT', 'This QR code already belongs to another design.');
+    if (!owner) db.prepare('INSERT INTO design_qr_codes(code,design_id,is_default) VALUES (?,?,0)').run(code,id);
+    return { code, isDefault: Boolean(owner?.is_default) };
+  }
+  app.get('/api/designs/:design/qr-codes', (req, res) => {
+    const id = textDesignId(req.params.design);
+    if (!id) throw new ApiError(400, 'INVALID_DESIGN_ID', 'Design ID is required.');
+    const codes = db.prepare('SELECT code,is_default AS isDefault FROM design_qr_codes WHERE design_id=? ORDER BY is_default DESC,code').all(id);
+    if (!codes.length) {
+      const owner = db.prepare('SELECT design_id FROM design_qr_codes WHERE code=?').get(`${id}_default`);
+      if (owner && owner.design_id !== id) throw new ApiError(409, 'QR_CODE_CONFLICT', 'The default QR code already belongs to another design.');
+      codes.push({ code: `${id}_default`, isDefault: 1 });
+    }
+    res.json({ designId: id, codes });
+  });
+  app.post('/api/designs/:design/qr-codes', json, (req, res) => {
+    const id = textDesignId(req.params.design);
+    if (!id || !req.body || Object.keys(req.body).length !== 1 || !Object.hasOwn(req.body,'code')) throw new ApiError(400, 'INVALID_FIELD', 'Provide a Design ID and QR code.');
+    const code = qrCode(req.body.code);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const existed = db.prepare('SELECT 1 FROM design_qr_codes WHERE code=?').get(code);
+      const result = registerQr(id,code);
+      db.exec('COMMIT');
+      res.status(existed ? 200 : 201).json({ designId: id, ...result });
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  });
+  app.delete('/api/designs/:design/qr-codes', json, (req, res) => {
+    const id = textDesignId(req.params.design);
+    if (!id || !req.body || Object.keys(req.body).length !== 1 || !Object.hasOwn(req.body,'code')) throw new ApiError(400, 'INVALID_FIELD', 'Provide a Design ID and QR code.');
+    const code = qrCode(req.body.code), record = db.prepare('SELECT is_default FROM design_qr_codes WHERE design_id=? AND code=?').get(id,code);
+    if (!record) throw new ApiError(404, 'QR_CODE_NOT_FOUND', 'QR code not found for this design.');
+    if (record.is_default) throw new ApiError(409, 'DEFAULT_QR_REQUIRED', 'A default QR code cannot be removed.');
+    db.prepare('DELETE FROM design_qr_codes WHERE design_id=? AND code=?').run(id,code);
+    res.status(204).end();
+  });
+  app.get('/api/qr/resolve', (req, res) => {
+    const code = qrCode(req.query.value);
+    const matches = new Map();
+    for (const row of db.prepare('SELECT design_id FROM design_qr_codes WHERE code=?').all(code)) matches.set(row.design_id,'registered');
+    for (const row of db.prepare('SELECT id AS design_id FROM designs WHERE id=?').all(code)) if(!matches.has(row.design_id))matches.set(row.design_id,'legacy');
+    for (const row of db.prepare('SELECT design_id FROM legacy_qr_aliases WHERE code=?').all(code)) if(!matches.has(row.design_id))matches.set(row.design_id,'legacy');
+    res.json({ code, matches: [...matches].map(([designId,source]) => ({ designId,source })) });
+  });
   app.get('/api/categories', (_req, res) => {
     res.json({ categories: db.prepare('SELECT id, parent_id AS parentId, name FROM categories ORDER BY name COLLATE NOCASE, id').all() });
   });
@@ -195,7 +276,9 @@ export async function createPhotoApp({ storageDir, token }) {
     try {
       await writeFile(path.join(dir, `original.${extension}`), req.file.buffer, { flag: 'wx' });
       await writeFile(path.join(dir, 'thumbnail.webp'), thumbnail, { flag: 'wx' });
-      insert.run(id, designId, new Date().toISOString(), metadata.width, metadata.height, req.file.size, mimeType, extension);
+      db.exec('BEGIN IMMEDIATE');
+      try { ensureDesign(designId); insert.run(id, designId, new Date().toISOString(), metadata.width, metadata.height, req.file.size, mimeType, extension); db.exec('COMMIT'); }
+      catch (error) { db.exec('ROLLBACK'); throw error; }
     } catch (error) {
       try { await rm(dir, { recursive: true, force: true }); } catch (cleanupError) { console.error('Could not remove incomplete upload:', cleanupError.message); }
       throw error;
@@ -308,10 +391,22 @@ export async function createPhotoApp({ storageDir, token }) {
         const current = findProject.get(id);
         if ((current?.revision || 0) !== revision) throw new ApiError(409, 'REVISION_CONFLICT', 'The server photo changed. Open it again before saving.');
         if (!existing) {
+          ensureDesign(designId);
+          if (layers.showQr && Object.hasOwn(layers, 'qrValue')) {
+            if (!designId || layers.qrDesign !== designId) throw new ApiError(400, 'INVALID_QR_DESIGN', 'Choose a QR for this design before saving.');
+            registerQr(designId, layers.qrValue);
+          }
+          if (layers.showQr && !Object.hasOwn(layers,'qrValue') && typeof layers.design === 'string' && layers.design.trim()) db.prepare('INSERT OR IGNORE INTO legacy_qr_aliases(code,design_id) VALUES (?,?)').run((typeof layers.qrPrefix === 'string' ? layers.qrPrefix : '') + textDesignId(layers.design),textDesignId(layers.design));
           insert.run(id, designId, new Date().toISOString(), originalMeta.width, originalMeta.height, original.size, FORMAT[originalMeta.format][1], FORMAT[originalMeta.format][0]);
           db.prepare('INSERT INTO photo_project_storage(photo_id,directory_name) VALUES (?,?)').run(id, directoryName);
           db.prepare('INSERT INTO photo_projects VALUES (?,?,?,?,?,?,?)').run(id, next, JSON.stringify(layers), editedFile, thumbFile, operation, operationHash);
         } else {
+          ensureDesign(designId);
+          if (layers.showQr && Object.hasOwn(layers, 'qrValue')) {
+            if (!designId || layers.qrDesign !== designId) throw new ApiError(400, 'INVALID_QR_DESIGN', 'Choose a QR for this design before saving.');
+            registerQr(designId, layers.qrValue);
+          }
+          if (layers.showQr && !Object.hasOwn(layers,'qrValue') && typeof layers.design === 'string' && layers.design.trim()) db.prepare('INSERT OR IGNORE INTO legacy_qr_aliases(code,design_id) VALUES (?,?)').run((typeof layers.qrPrefix === 'string' ? layers.qrPrefix : '') + textDesignId(layers.design),textDesignId(layers.design));
           db.prepare('UPDATE photos SET design_id=? WHERE id=?').run(designId, id);
           db.prepare('UPDATE photo_projects SET revision=?,layers=?,edited_file=?,thumbnail_file=?,last_operation=?,operation_hash=? WHERE photo_id=?').run(next, JSON.stringify(layers), editedFile, thumbFile, operation, operationHash, id);
         }
@@ -350,6 +445,7 @@ export async function createPhotoApp({ storageDir, token }) {
     const designId = textDesignId(req.body.designId);
     db.exec('BEGIN IMMEDIATE');
     try {
+      ensureDesign(designId);
       setDesign.run(designId, row.id);
       if (findProject.get(row.id) && designId !== row.design_id) db.prepare('UPDATE photo_projects SET revision=revision+1,last_operation=?,operation_hash=? WHERE photo_id=?').run(randomUUID(), '', row.id);
       db.exec('COMMIT');

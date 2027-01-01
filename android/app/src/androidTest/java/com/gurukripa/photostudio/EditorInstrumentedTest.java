@@ -56,6 +56,19 @@ public class EditorInstrumentedTest {
             assertNotEquals("Two-line tag draws a background for its second line", Color.BLUE, twoLines.get().getPixel(200, 230));
         } finally { oneLine.get().recycle(); twoLines.get().recycle(); }
     }
+    @Test public void editableQrUsesItsOwnValueInsteadOfDesignId() throws Exception {
+        AtomicReference<Bitmap> image=new AtomicReference<>();
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(()->{try {
+            Bitmap source=Bitmap.createBitmap(600,400,Bitmap.Config.ARGB_8888);source.eraseColor(Color.LTGRAY);
+            JSONObject data=new JSONObject().put("design","00017").put("showQr",true).put("qrPrefix","ID:").put("qrValue","ID:custom-42").put("qrDesign","00017");
+            image.set(new EditorView(InstrumentationRegistry.getInstrumentation().getTargetContext(),source,data,null).export());
+        } catch(Exception e) {throw new RuntimeException(e);} });
+        Bitmap full=image.get();Bitmap crop=Bitmap.createBitmap(full,200,100,200,200);
+        try {int[] pixels=new int[200*200];crop.getPixels(pixels,0,200,0,0,200,200);
+            String decoded=new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(200,200,pixels)))).getText();
+            assertEquals("ID:custom-42",decoded);
+        } finally {crop.recycle();full.recycle();}
+    }
     @Test public void launchesHomeAndServerSetup() {
         try(ActivityScenario<MainActivity> scenario=ActivityScenario.launch(MainActivity.class)) {
             scenario.onActivity(activity->{

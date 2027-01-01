@@ -10,6 +10,7 @@ A standalone Node.js service for storing item photos on a desktop and serving th
 - Lets a client assign or change a photo's Design ID. No inventory lookup or verification is performed yet.
 - Organizes photos in nested categories. Photos may belong to one category or remain uncategorized; image files are not moved.
 - Stores editable photo projects with the untouched original, current edited image, and editor settings; revision checks protect against overwriting newer project edits.
+- Associates each Design ID with its default `<Design ID>_default` QR value and optional additional custom values. Existing Design ID codes remain resolvable as legacy values.
 - Requires a bearer token for all `/api` endpoints. The `/health` endpoint returns only a basic status.
 
 The server stores editor settings supplied by the Android app, but does not itself render edits. Label generation, user accounts, photo deletion, automatic backup, and MySQL integration are not implemented. Originals may contain camera EXIF metadata, including location; review this before sharing photos externally.
@@ -81,10 +82,16 @@ Send `Authorization: Bearer <token>` on every `/api` request. JSON responses use
 | `GET /api/projects/{id}/operations/{operation}` | Check a save ID: `committed` includes its revision and current project revision; `unknown` means no completed save is recorded. |
 | `GET /api/photos/{id}/project` | Retrieve saved layers and revision for an editable photo. |
 | `GET /api/photos/{id}/edited` | Retrieve the current edited image for an editable photo. The existing original endpoint returns the unchanged original. |
+| `GET /api/designs/{design}/qr-codes` | List the default and custom QR values for a design. |
+| `POST /api/designs/{design}/qr-codes` | Register a custom QR using `{ "code": "..." }`; the same registered value cannot belong to two designs. |
+| `DELETE /api/designs/{design}/qr-codes` | Remove a custom QR using `{ "code": "..." }`; the default cannot be removed. Removing a value may affect printed labels. |
+| `GET /api/qr/resolve?value=...` | Find possible designs for a QR, including known legacy values. Callers must ask the user if multiple designs match. |
 
 Category tables are created automatically at server startup without changing existing photo records or files. Existing photos start uncategorized. Stop the server and back up the entire storage folder before updating; restart the updated server before using categories in the Android app.
 
 Editable project tables are also created at startup. Existing separate photo uploads remain unchanged and do not acquire editable layers automatically. Project originals may be up to 30 MiB; edited images up to 12 MiB. Keep backups of the complete storage folder; a sudden shutdown may leave unused project files that must be investigated before cleanup.
+
+On startup, existing photo Design IDs gain their default QR in the index. Existing editable QR overlays are preserved, and known old prefixes from saved layers are indexed as legacy codes. Codes printed from older standalone photos with an unknown prefix cannot always be inferred; the app asks for the Design ID when lookup cannot identify one. If a custom code conflicts with another design's default, resolve the custom code ownership before creating that design.
 
 Editable saves record completed operation IDs in SQLite. The Android app retains the same save ID and exact pending snapshot until confirmed, so a retry can check whether it already succeeded. First-save attempts use unique storage directories; existing interrupted folders are preserved, not overwritten or deleted. Restart the updated server before using the updated app. Keep only one server process running for a storage folder. A backup and restore test are still required; recovery has not been verified for every hardware power-loss scenario.
 

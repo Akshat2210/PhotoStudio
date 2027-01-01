@@ -2,6 +2,8 @@
 
 Status: discussion draft. The design and implementation plan require approval before code changes.
 
+Current direction: Design IDs and QR values are separate again. Each Design ID has a `<Design ID>_default` QR and may have additional custom QR values. The inventory and quantity proposals below remain unimplemented and require separate decisions.
+
 ## Existing project
 
 - The desktop server stores photos and thumbnails on disk and metadata in SQLite. A photo may have a text Design ID; several photos can have the same Design ID.

@@ -150,10 +150,35 @@ public final class MainActivity extends Activity {
             RGBLuminanceSource source=new RGBLuminanceSource(b.getWidth(),b.getHeight(),pixels);
             HashMap<DecodeHintType,Object> hints=new HashMap<>(); hints.put(DecodeHintType.TRY_HARDER,true);
             String value=new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(source)),hints).getText(); b.recycle(); capture.delete();
-            String prefix=state==null?"":state.optString("qrPrefix","");
-            if(!prefix.isEmpty() && value.startsWith(prefix)) value=value.substring(prefix.length());
-            if(designField!=null) designField.setText(DesignRules.validate(value)); else message("Scanned code",value);
+            resolveScannedQr(value);
         } catch(Exception e) { message("Code not recognized","Try again with a clear, well-lit photo, or enter the Design ID manually."); }
+    }
+    private void applyScannedQr(String design,String value) {
+        try {
+            if(designField==null || state==null)return;
+            designField.setText(DesignRules.validate(design));
+            String prefix=state.optString("qrPrefix","");
+            if(prefix.isEmpty() || !value.startsWith(prefix))prefix="";
+            state.put("qrPrefix",prefix).put("qrBase",value.substring(prefix.length())).put("qrValue",value).put("qrDesign",DesignRules.validate(design));
+            if(editor!=null)editor.invalidate(); checkpoint();
+        } catch(Exception e) {message("Cannot use QR",e.getMessage());}
+    }
+    private void legacyScanChoice(String value,String reason) {
+        String prefix=state==null?"":state.optString("qrPrefix","");
+        String suggested=!prefix.isEmpty()&&value.startsWith(prefix)?value.substring(prefix.length()):value;
+        EditText input=field("Design ID",suggested);
+        new AlertDialog.Builder(this).setTitle("Choose Design ID").setMessage(reason+" You can enter the Design ID for this code.").setView(input)
+            .setPositiveButton("Use",(d,w)->{try{String id=DesignRules.validate(input.getText().toString());if(id.isEmpty())message("Design ID required","Enter the Design ID for this QR code.");else applyScannedQr(id,value);}catch(Exception e){message("Invalid Design ID",e.getMessage());}}).setNegativeButton("Cancel",null).show();
+    }
+    private void resolveScannedQr(String value) {
+        final int version=screenVersion;
+        io.execute(()->{try {JSONArray matches=api().resolveQr(value);runOnUiThread(()->{
+            if(version!=screenVersion || isDestroyed())return;
+            if(matches.length()==1) {applyScannedQr(matches.optJSONObject(0).optString("designId"),value);return;}
+            if(matches.length()>1) {String[] labels=new String[matches.length()];for(int i=0;i<labels.length;i++)labels[i]=matches.optJSONObject(i).optString("designId");
+                new AlertDialog.Builder(this).setTitle("QR matches multiple designs").setItems(labels,(d,index)->applyScannedQr(labels[index],value)).setNegativeButton("Cancel",null).show();return;}
+            legacyScanChoice(value,"This QR is not registered on the server.");
+        });}catch(Exception e){runOnUiThread(()->{if(version==screenVersion&&!isDestroyed())legacyScanChoice(value,"Could not look up this QR on the server.");});}});
     }
 
     private void drafts() {
@@ -303,10 +328,33 @@ public final class MainActivity extends Activity {
     private void qrDialog() {
         if (overlayEditorDialog != null && overlayEditorDialog.isShowing()) return;
         LinearLayout form=new LinearLayout(this); form.setOrientation(LinearLayout.VERTICAL); form.setPadding(dp(16),0,dp(16),0);
-        form.addView(text("QR contains only the optional identifier prefix and Design ID. Verify it with your actual scanner before production."));
-        EditText prefix=field("Optional item-identifier prefix",state.optString("qrPrefix","")); form.addView(prefix);
-        overlayEditorDialog = new AlertDialog.Builder(this).setTitle("QR code").setView(form).setPositiveButton("Show",(d,w)->{
-            try { String id=DesignRules.validate(designField.getText().toString()); DesignRules.qrContent(id,prefix.getText().toString()); state.put("design",id); state.put("qrPrefix",prefix.getText().toString()); state.put("showQr",true); editor.active="qr"; editor.invalidate(); checkpoint(); }
+        form.addView(text("Default: Design ID + _default. Enter a custom value or choose a saved code. The prefix is included in the QR. Save the code or editable photo to make it searchable on the server."));
+        final String id; try{id=DesignRules.validate(designField.getText().toString());}catch(Exception e){message("Invalid Design ID",e.getMessage());return;}
+        String initial=state.has("qrValue")?state.optString("qrBase",state.optString("qrValue","")):state.optBoolean("showQr",false)?id:id.isEmpty()?"":DesignRules.defaultQr(id);
+        EditText code=field("QR value",initial); form.addView(code);
+        EditText prefix=field("Optional item-identifier prefix",state.has("qrValue")&&!state.has("qrBase")?"":state.optString("qrPrefix","")); form.addView(prefix);
+        form.addView(button("Choose saved QR",()->{
+            String design=DesignRules.validate(designField.getText().toString());if(design.isEmpty()){message("Design ID required","Enter a Design ID first.");return;}
+            final int version=screenVersion;io.execute(()->{try{JSONArray codes=api().qrCodes(design);runOnUiThread(()->{
+                if(version!=screenVersion || overlayEditorDialog==null || !overlayEditorDialog.isShowing())return;
+                String[] options=new String[codes.length()];for(int i=0;i<options.length;i++)options[i]=codes.optJSONObject(i).optString("code");
+                new AlertDialog.Builder(this).setTitle("Saved QR codes").setItems(options,(d,index)->{prefix.setText("");code.setText(options[index]);}).setNegativeButton("Cancel",null).show();
+            });}catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Cannot load QR codes",safeError(e));});}});
+        }));
+        form.addView(button("Add QR to server",()->{
+            final String design,selected;try{design=DesignRules.validate(designField.getText().toString());if(design.isEmpty())throw new IllegalArgumentException("Enter a Design ID first.");selected=DesignRules.codeContent(code.getText().toString(),prefix.getText().toString());}
+            catch(Exception e){message("Cannot add QR",e.getMessage());return;}
+            final int version=screenVersion;io.execute(()->{try{api().addQrCode(design,selected);runOnUiThread(()->{if(version==screenVersion)toast("QR code saved for this design.");});}catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Cannot add QR","The QR may already belong to another design. "+safeError(e));});}});
+        }));
+        form.addView(button("Remove saved custom QR",()->{
+            final String design,selected;try{design=DesignRules.validate(designField.getText().toString());if(design.isEmpty())throw new IllegalArgumentException("Enter a Design ID first.");selected=DesignRules.codeContent(code.getText().toString(),prefix.getText().toString());}
+            catch(Exception e){message("Cannot remove QR",e.getMessage());return;}
+            new AlertDialog.Builder(this).setTitle("Remove custom QR?").setMessage("Printed labels using this code may no longer find this design. Saving an editable photo that uses it may register it again. The default QR cannot be removed.")
+                .setPositiveButton("Remove",(d,w)->{final int version=screenVersion;io.execute(()->{try{api().removeQrCode(design,selected);runOnUiThread(()->{if(version==screenVersion)toast("Custom QR removed.");});}catch(Exception e){runOnUiThread(()->{if(version==screenVersion)message("Cannot remove QR",safeError(e));});}});}).setNegativeButton("Cancel",null).show();
+        }));
+        ScrollView qrScroll=new ScrollView(this);qrScroll.addView(form);
+        overlayEditorDialog = new AlertDialog.Builder(this).setTitle("QR code").setView(qrScroll).setPositiveButton("Show",(d,w)->{
+            try { String design=DesignRules.validate(designField.getText().toString());if(design.isEmpty())throw new IllegalArgumentException("Enter a Design ID first.");String selected=DesignRules.codeContent(code.getText().toString(),prefix.getText().toString()); state.put("design",design); state.put("qrPrefix",prefix.getText().toString()); state.put("qrBase",code.getText().toString());state.put("qrValue",selected);state.put("qrDesign",design); state.put("showQr",true); editor.active="qr"; editor.invalidate(); checkpoint(); }
             catch(Exception e) { message("Cannot create QR",e.getMessage()); }
         }).setNeutralButton("Remove",(d,w)->put("showQr",false)).setNegativeButton("Cancel",null).create();
         overlayEditorDialog.setOnDismissListener(dialog -> overlayEditorDialog = null);
@@ -322,7 +370,7 @@ public final class MainActivity extends Activity {
     }
     private void testQr() {
         try {
-            String value=DesignRules.qrContent(designField.getText().toString(),state.optString("qrPrefix",""));
+            String value=state.has("qrValue")?state.optString("qrValue",""):DesignRules.qrContent(designField.getText().toString(),state.optString("qrPrefix",""));
             HashMap<EncodeHintType,Object> hints=new HashMap<>(); hints.put(EncodeHintType.MARGIN,4); hints.put(EncodeHintType.CHARACTER_SET,"UTF-8");
             BitMatrix bits=new MultiFormatWriter().encode(value,BarcodeFormat.QR_CODE,256,256,hints);
             int[] pixels=new int[256*256]; for(int y=0;y<256;y++) for(int x=0;x<256;x++) pixels[y*256+x]=bits.get(x,y)?Color.BLACK:Color.WHITE;
@@ -352,7 +400,8 @@ public final class MainActivity extends Activity {
 
     private void upload(boolean raw) {
         try {
-            DesignRules.validate(designField.getText().toString());
+            String design=DesignRules.validate(designField.getText().toString());
+            if(!raw && state.optBoolean("showQr",false) && state.has("qrValue") && !design.equals(state.optString("qrDesign","")))throw new IllegalArgumentException("Choose a QR code for the current Design ID first.");
             if(state.optString("status","").startsWith("UNCERTAIN") || state.optString("status","").equals("UPLOADING")) {
                 new AlertDialog.Builder(this).setTitle("Check before retrying")
                         .setMessage("The previous upload may have reached the server. Check the server gallery first; retrying can create a duplicate.")
@@ -392,6 +441,7 @@ public final class MainActivity extends Activity {
             String previous=state.optString("projectPending","");
             if(previous.isEmpty()) {
                 operation=UUID.randomUUID().toString(); String design=DesignRules.validate(designField.getText().toString());
+                if(state.optBoolean("showQr",false) && state.has("qrValue") && !design.equals(state.optString("qrDesign","")))throw new IllegalArgumentException("Choose a QR code for the current Design ID first.");
                 JSONObject layers=new JSONObject(state.toString());
                 for(String key:new String[]{"status","editRevision","originalRecordId","editedRecordId","importBatch","importOrder","projectId","projectRevision","projectServer","projectSaving","projectPending","projectPendingData"})layers.remove(key);
                 layers.put("design",design);
@@ -429,7 +479,18 @@ public final class MainActivity extends Activity {
                 }catch(Exception e){if(!isDestroyed())message("Save needs checking","The server accepted the photo, but the local draft could not be updated. Open the server copy before saving again.");}finally{projectSavesInProgress.remove(target);}});
             } catch(Exception error) {runOnUiThread(()->{try {JSONObject saved=target.equals(current)&&!isDestroyed()?state:store.load(target);saved.put("projectSaving",false).put("status","UNCERTAIN — check editable server copy");store.save(target,saved);if(target.equals(current)&&!isDestroyed()&&status!=null)status.setText("Draft: "+saved.optString("status"));}catch(Exception ignored){}
                 projectSavesInProgress.remove(target);
-                if(!isDestroyed())message("Save not confirmed","Your local draft and pending save are preserved. Try saving again to check or resume the same save. "+safeError(error));});}
+                if(!isDestroyed()) {
+                    if(error instanceof PhotoApi.ApiFailure && java.util.Arrays.asList("QR_CODE_CONFLICT","INVALID_QR_CODE","INVALID_QR_DESIGN").contains(((PhotoApi.ApiFailure)error).code)) {
+                        new AlertDialog.Builder(this).setTitle("QR could not be saved").setMessage("The server rejected this QR. It may already belong to another design. You can discard this rejected save while keeping your local edits, then choose a different QR.")
+                            .setPositiveButton("Discard rejected save",(d,w)->{try {
+                                JSONObject saved=target.equals(current)&&!isDestroyed()?state:store.load(target);
+                                if(!operation.equals(saved.optString("projectPending")))return;
+                                JSONObject updated=new JSONObject(saved.toString()).put("projectSaving",false).put("status","LOCAL CHANGES — choose a QR");updated.remove("projectPending");updated.remove("projectPendingData");store.save(target,updated);
+                                saved.put("projectSaving",false).put("status","LOCAL CHANGES — choose a QR");saved.remove("projectPending");saved.remove("projectPendingData");store.removePendingImage(target,operation);
+                                if(target.equals(current)&&status!=null)status.setText("Draft: "+saved.optString("status"));
+                            }catch(Exception ex){message("Could not clear rejected save","Your draft has been kept. "+safeError(ex));}}).setNegativeButton("Keep pending",null).show();
+                    } else message("Save not confirmed","Your local draft and pending save are preserved. Try saving again to check or resume the same save. "+safeError(error));
+                }});}
         });
     }
     private void openEditableProject(String id) {

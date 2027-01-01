@@ -97,6 +97,8 @@ public class OverlayControlsInstrumentedTest {
         scenario.onActivity(activity -> {
             try {
                 assertTrue(state(activity).optBoolean("showQr"));
+                assertEquals("00017_default", state(activity).optString("qrValue"));
+                assertEquals("00017", state(activity).optString("qrDesign"));
                 assertEquals("qr", editor(activity).active);
             } catch (Exception e) { throw new RuntimeException(e); }
         });

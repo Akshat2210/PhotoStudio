@@ -16,6 +16,8 @@ test('existing photo database and files survive category setup and restart', asy
       width INTEGER NOT NULL, height INTEGER NOT NULL, original_bytes INTEGER NOT NULL,
       mime_type TEXT NOT NULL, extension TEXT NOT NULL);`);
     db.prepare('INSERT INTO photos VALUES (?,?,?,?,?,?,?,?)').run(id, '00017', '2026-01-01', 1, 1, 4, 'image/jpeg', 'jpg');
+    db.exec(`CREATE TABLE photo_projects (photo_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, layers TEXT NOT NULL, edited_file TEXT NOT NULL, thumbnail_file TEXT NOT NULL, last_operation TEXT NOT NULL, operation_hash TEXT NOT NULL)`);
+    db.prepare('INSERT INTO photo_projects VALUES (?,?,?,?,?,?,?)').run(id, 1, JSON.stringify({design:'00017',showQr:true,qrPrefix:'ID:'}), 'edited.jpg', 'thumb.webp', 'old-operation', 'old-hash');
     db.close();
     const photoDir = path.join(root, 'photos', id);
     await mkdir(photoDir, { recursive: true });
@@ -26,6 +28,9 @@ test('existing photo database and files survive category setup and restart', asy
     const check = new DatabaseSync(path.join(root, 'photos.sqlite'));
     assert.equal(check.prepare('SELECT design_id FROM photos WHERE id=?').get(id).design_id, '00017');
     assert.equal(check.prepare('SELECT COUNT(*) AS count FROM photo_categories').get().count, 0);
+    assert.equal(check.prepare('SELECT design_id FROM design_qr_codes WHERE code=?').get('00017_default').design_id, '00017');
+    assert.equal(check.prepare('SELECT design_id FROM legacy_qr_aliases WHERE code=?').get('ID:00017').design_id, '00017');
+    assert.equal(JSON.parse(check.prepare('SELECT layers FROM photo_projects WHERE photo_id=?').get(id).layers).qrPrefix, 'ID:');
     check.close();
     assert.equal((await readFile(path.join(photoDir, 'original.jpg'))).toString(), 'test');
   } finally {

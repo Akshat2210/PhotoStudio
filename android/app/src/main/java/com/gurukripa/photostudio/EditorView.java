@@ -81,7 +81,7 @@ final class EditorView extends View {
     private void drawQr(Canvas c,RectF r) {
         if(!state.optBoolean("showQr",false)) return;
         try {
-            String content=DesignRules.qrContent(state.optString("design",""),state.optString("qrPrefix",""));
+            String content=state.has("qrValue")?state.optString("qrValue",""):DesignRules.qrContent(state.optString("design",""),state.optString("qrPrefix",""));
             Map<EncodeHintType,Object> hints=new HashMap<>(); hints.put(EncodeHintType.MARGIN,4); hints.put(EncodeHintType.CHARACTER_SET,"UTF-8");
             BitMatrix bits=new MultiFormatWriter().encode(content,BarcodeFormat.QR_CODE,256,256,hints);
             Bitmap qr=Bitmap.createBitmap(256,256,Bitmap.Config.ARGB_8888);

@@ -13,6 +13,10 @@ import java.util.UUID;
 import javax.net.ssl.HttpsURLConnection;
 
 final class PhotoApi {
+    static final class ApiFailure extends IOException {
+        final int status; final String code;
+        ApiFailure(int status,String code) { super("Server returned HTTP "+status+". Check the server and token."); this.status=status; this.code=code; }
+    }
     private static final int MAX_UPLOAD = 12 * 1024 * 1024;
     private final String base, token;
     interface ConnectionOpener { HttpsURLConnection open(URL url) throws IOException; }
@@ -34,7 +38,13 @@ final class PhotoApi {
     private byte[] response(HttpsURLConnection c, int limit) throws Exception {
         try {
             int status = c.getResponseCode();
-            if (status < 200 || status >= 300) throw new IOException("Server returned HTTP " + status + ". Check the server and token.");
+            if (status < 200 || status >= 300) {
+                String code="";
+                try(InputStream in=c.getErrorStream();ByteArrayOutputStream out=new ByteArrayOutputStream()) {
+                    if(in!=null){byte[] b=new byte[2048];int n;while((n=in.read(b))!=-1 && out.size()+n<=65536)out.write(b,0,n);code=new JSONObject(out.toString("UTF-8")).getJSONObject("error").optString("code","");}
+                } catch(Exception ignored) { }
+                throw new ApiFailure(status,code);
+            }
             try (InputStream in = c.getInputStream(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] b = new byte[8192]; int n, total = 0;
                 while ((n = in.read(b)) != -1) { total += n; if (total > limit) throw new IOException("Server response is too large."); out.write(b,0,n); }
@@ -49,6 +59,22 @@ final class PhotoApi {
     }
     JSONArray categories() throws Exception {
         return new JSONObject(new String(response(connection("/api/categories","GET"),1024*1024),StandardCharsets.UTF_8)).getJSONArray("categories");
+    }
+    JSONArray qrCodes(String design) throws Exception {
+        String id=URLEncoder.encode(DesignRules.validate(design),StandardCharsets.UTF_8.name()).replace("+","%20");
+        return new JSONObject(new String(response(connection("/api/designs/"+id+"/qr-codes","GET"),1024*1024),StandardCharsets.UTF_8)).getJSONArray("codes");
+    }
+    void addQrCode(String design,String code) throws Exception {
+        String id=URLEncoder.encode(DesignRules.validate(design),StandardCharsets.UTF_8.name()).replace("+","%20");
+        jsonRequest("/api/designs/"+id+"/qr-codes","POST",new JSONObject().put("code",code));
+    }
+    void removeQrCode(String design,String code) throws Exception {
+        String id=URLEncoder.encode(DesignRules.validate(design),StandardCharsets.UTF_8.name()).replace("+","%20");
+        jsonRequest("/api/designs/"+id+"/qr-codes","DELETE",new JSONObject().put("code",code));
+    }
+    JSONArray resolveQr(String value) throws Exception {
+        String encoded=URLEncoder.encode(value,StandardCharsets.UTF_8.name());
+        return new JSONObject(new String(response(connection("/api/qr/resolve?value="+encoded,"GET"),1024*1024),StandardCharsets.UTF_8)).getJSONArray("matches");
     }
     JSONArray listCategory(String category, int offset) throws Exception {
         String path="/api/photos?limit=100&offset="+offset+"&categoryId="+URLEncoder.encode(category,StandardCharsets.UTF_8.name());

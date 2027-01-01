@@ -10,4 +10,9 @@ public class DesignRulesTest {
     @Test(expected=IllegalArgumentException.class) public void rejectsControlCharacters() { DesignRules.validate("a\nb"); }
     @Test public void qrContainsOnlyConfiguredPrefixAndId() { assertEquals("ID:00017",DesignRules.qrContent("00017","ID:")); }
     @Test(expected=IllegalArgumentException.class) public void qrRequiresId() { DesignRules.qrContent("",""); }
+    @Test public void defaultAndCustomQrAreSeparateFromDesign() {
+        assertEquals("00017_default",DesignRules.defaultQr("00017"));
+        assertEquals("ID:custom-1",DesignRules.codeContent("custom-1","ID:"));
+    }
+    @Test(expected=IllegalArgumentException.class) public void customQrCannotBeEmpty() { DesignRules.codeContent("", "ID:"); }
 }
