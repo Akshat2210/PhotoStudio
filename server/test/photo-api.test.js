@@ -11,7 +11,7 @@ const token = 'test-token-0123456789-abcdefghijklmnopqrstuvwxyz';
 let directory, state, server, base;
 
 async function start() {
-  state = await createPhotoApp({ storageDir: directory, token });
+  state = await createPhotoApp({ storageDir: directory, token, requireDevice: false });
   server = state.app.listen(0, '127.0.0.1');
   await new Promise((resolve, reject) => { server.once('listening', resolve); server.once('error', reject); });
   base = `http://127.0.0.1:${server.address().port}`;

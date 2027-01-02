@@ -6,6 +6,8 @@ import java.io.OutputStream;
 import java.net.URL;
 import java.security.cert.Certificate;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
 import static org.junit.Assert.*;
 public class PhotoApiTest {
     @Test(expected=IllegalArgumentException.class) public void rejectsHttp() { new PhotoApi("http://localhost:3847","abcdefghijklmnopqrstuvwxyz012345"); }
@@ -26,8 +28,9 @@ public class PhotoApiTest {
             @Override public Certificate[] getServerCertificates() { return null; }
         }
         FailureConnection[] opened=new FailureConnection[1];
-        PhotoApi api=new PhotoApi("https://example.test","abcdefghijklmnopqrstuvwxyz012345",url -> opened[0]=new FailureConnection(url));
+        SSLContext context=SSLContext.getInstance("TLS");context.init(null,null,null);SSLSocketFactory custom=context.getSocketFactory();
+        PhotoApi api=new PhotoApi("https://example.test","abcdefghijklmnopqrstuvwxyz012345",url -> opened[0]=new FailureConnection(url),custom);
         try { api.upload(new byte[]{1,2,3},"00017"); fail("Expected server error"); }
-        catch(IOException expected) { assertTrue(expected.getMessage().contains("401")); assertTrue(opened[0].closed); }
+        catch(IOException expected) { assertTrue(expected.getMessage().contains("401")); assertTrue(opened[0].closed); assertSame(custom,opened[0].getSSLSocketFactory()); assertSame(HttpsURLConnection.getDefaultHostnameVerifier(),opened[0].getHostnameVerifier()); }
     }
 }

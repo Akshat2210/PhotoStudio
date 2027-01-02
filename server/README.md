@@ -11,7 +11,7 @@ A standalone Node.js service for storing item photos on a desktop and serving th
 - Organizes photos in nested categories. Photos may belong to one category or remain uncategorized; image files are not moved.
 - Stores editable photo projects with the untouched original, current edited image, and editor settings; revision checks protect against overwriting newer project edits.
 - Associates each Design ID with its default `<Design ID>_default` QR value and optional additional custom values. Existing Design ID codes remain resolvable as legacy values.
-- Requires a bearer token for all `/api` endpoints. The `/health` endpoint returns only a basic status.
+- Requires both a bearer token and an individually registered client certificate for all `/api` endpoints. HTTPS also requires a valid client certificate during the TLS handshake. The `/health` endpoint returns only a basic status, but HTTPS clients still need a certificate to reach it.
 
 The server stores editor settings supplied by the Android app, but does not itself render edits. Label generation, user accounts, photo deletion, automatic backup, and MySQL integration are not implemented. Originals may contain camera EXIF metadata, including location; review this before sharing photos externally.
 
@@ -52,13 +52,30 @@ PHOTO_HOST=0.0.0.0
 PHOTO_PORT=3847
 PHOTO_TLS_CERT=C:/path/to/server-certificate.pem
 PHOTO_TLS_KEY=C:/path/to/server-private-key.pem
+PHOTO_CLIENT_CA=C:/path/to/device-ca-public-certificate.pem
 ```
 
 Keep the saved `PHOTO_API_TOKEN` in `.env`, then run `npm start`. Do not replace a working `.env` with the example or regenerate the token unless you intend to reconfigure clients.
 
-Use the desktop's reachable address or hostname in the Android app, not `0.0.0.0`. A certificate must match that address or hostname and be trusted by the client. Protect the private key and do not disable certificate verification in the app.
+Use the desktop's reachable address or hostname in the Android app, not `0.0.0.0`. A server certificate must match that address or hostname and be trusted by the client. Protect private keys and do not disable certificate verification in the app. The HTTPS server also requires `PHOTO_CLIENT_CA` to identify the separate public device CA, and each API client must present an approved device certificate as well as the token.
 
-For a temporary experiment on a trusted private network only, `PHOTO_ALLOW_INSECURE_LAN=1` permits HTTP with a non-loopback `PHOTO_HOST`. HTTP exposes both the token and photos to the network; this is not suitable for production or public internet access. Do not forward the port to the internet. The service provides a shared token, not individual user accounts or roles.
+For this desktop, the local certificate and private keys are under `tls/` (ignored by Git), and `.env` points to the server certificate and key. The Android project includes only the public local CA certificate and trusts it for `192.168.1.18`. Keep both private keys and the API token private, and back up the TLS folder securely. If the desktop's IP changes, the server certificate and Android trust configuration must be updated; reserve the address in the router if possible. A new local CA also requires updating the app's bundled public CA. Do not commit files from `tls/`.
+
+### Certificate manager
+
+Run `python certificate_manager.py` from this folder using Python 3 with Tkinter. OpenSSL is required; the script detects the Git for Windows installation or uses `OPENSSL_PATH` if set. The window can inspect certificates, create a separate local CA, generate a server certificate for an IP or hostname, export the public CA, and explicitly update the server's `.env`. It never overwrites an existing key or certificate. Activating a certificate backs up the previous `.env` inside the ignored `tls/config-backups/` directory; this backup contains the API token and must be kept private. Restart the server after changing its configuration. Review and restrict Windows access to the TLS folder and backups.
+
+To add trust on Android, export **only the public CA certificate** (`ca.pem`), transfer it securely, and use **Server setup → Import CA certificate** after saving the exact HTTPS server address and port. Compare the SHA-256 fingerprint shown in both places before confirming. Never transfer `ca-key.pem` or `server-key.pem` to the phone. Imported trust is scoped to that exact address and port; HTTPS hostname verification remains enabled.
+
+### Register Android devices
+
+Server trust and device identity use separate CAs. In the certificate manager, open **Manage Android devices**, create a separate device CA, and choose **Use device CA in .env**. Restart the updated server to create its device registry. With device authentication enabled, phones without an approved client certificate cannot access the API.
+
+On each phone, save the HTTPS address and API token in **Server setup**, select **Create device request**, and save the request file. The private key is generated in Android Keystore and never included in the request. Transfer the request to the desktop. In **Manage Android devices**, select **Approve request**, give the phone a name, and compare the public-key fingerprint with the phone before confirming. The manager signs the request and registers the certificate in the server's SQLite database. Transfer the resulting `device-bundle.pem` to that same phone and select **Import device certificate**. It contains only public certificates. Then use **Test saved connection**.
+
+The manager lists active and revoked device certificates and can revoke a selected device. The server checks the registry on every API request, including reused connections; a request already in progress may finish. Device names and request methods appear in the server console; this is not a persistent audit log. Keep the device CA private key and the whole TLS folder private. If a phone is lost, revoke its certificate. Reinstalling the app or changing the server origin can require a new request and approval.
+
+The legacy `PHOTO_ALLOW_INSECURE_LAN=1` setting can permit an HTTP listener for diagnostics, but HTTP cannot supply a client certificate and therefore cannot access the authenticated API. Do not send the token over HTTP or forward the port to the internet. Device certificates identify registered certificates, not individual users or roles.
 
 ## API
 
@@ -67,6 +84,7 @@ Send `Authorization: Bearer <token>` on every `/api` request. JSON responses use
 | Method and path | Purpose |
 | --- | --- |
 | `GET /health` | Basic server status; no token required. |
+| `GET /api/device` | Identify the currently authenticated registered device. |
 | `POST /api/photos` | Multipart upload: file field `photo`, optional text field `designId`. |
 | `GET /api/photos?designId=ABC&categoryId=uncategorized&limit=30&offset=0` | List photos; optional `designId` is an exact match and `categoryId` is a category ID or `uncategorized`. Only direct members are shown. Limit is 1–100. |
 | `GET /api/photos/{id}` | Photo metadata and relative image URLs. |
@@ -97,13 +115,7 @@ Editable saves record completed operation IDs in SQLite. The Android app retains
 
 Uploads allow one JPEG, PNG or WebP image, up to 12 MiB and 40 million pixels. The server inspects and decodes the image rather than trusting the supplied filename or MIME type. Design IDs are optional text up to 50 characters, so leading zeroes are retained. Uploads get random server-generated IDs and filenames. Existing photos are never replaced by an upload. A retry after a lost response can create a second photo; automatic deduplication is not implemented.
 
-Example from the desktop in a second PowerShell session, after setting the same token:
-
-```powershell
-curl.exe -H "Authorization: Bearer $env:PHOTO_API_TOKEN" `
-  -F "designId=00017" -F "photo=@C:\path\to\item.jpg" `
-  http://127.0.0.1:3847/api/photos
-```
+An API client must present a registered device certificate during HTTPS and send the token. For desktop testing, use a separate test client certificate and key in an isolated environment; never export a phone's private key.
 
 The returned `photo` object contains `id`, `designId`, dimensions, byte count, MIME type, creation time, `originalUrl`, and `thumbnailUrl`. Android clients should send the token header when requesting image URLs too; the images are not public.
 

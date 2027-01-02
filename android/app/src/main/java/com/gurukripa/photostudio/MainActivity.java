@@ -32,9 +32,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
-    private static final int PICK=1, PHOTO=2, SCAN=3, EXPORT=4;
+    private static final int PICK=1, PHOTO=2, SCAN=3, EXPORT=4, IMPORT_CA=5, EXPORT_DEVICE_REQUEST=6, IMPORT_DEVICE_CERT=7;
     private final ExecutorService io=Executors.newSingleThreadExecutor();
     private DraftStore store; private SecureSettings settings;
+    private TrustedCertificateStore certificates; private String pendingCertificateOrigin;
+    private DeviceIdentityStore identities; private String pendingDeviceOrigin;
     private File current, capture; private JSONObject state; private Bitmap original; private EditorView editor;
     private final ArrayList<String> history=new ArrayList<>(); private int historyIndex=-1;
     private final ArrayList<File> draftBatch=new ArrayList<>();
@@ -46,11 +48,11 @@ public final class MainActivity extends Activity {
     private int dp(float value) { return (int)(value*getResources().getDisplayMetrics().density+0.5f); }
 
     @Override public void onCreate(Bundle saved) {
-        super.onCreate(saved); store=new DraftStore(this); settings=new SecureSettings(this);
-        if(saved!=null) { String pending=saved.getString("capture"); if(pending!=null) capture=new File(getCacheDir(),"camera/"+pending); }
+        super.onCreate(saved); store=new DraftStore(this); settings=new SecureSettings(this); certificates=new TrustedCertificateStore(this);identities=new DeviceIdentityStore(this);
+        if(saved!=null) { String pending=saved.getString("capture"); if(pending!=null) capture=new File(getCacheDir(),"camera/"+pending); pendingCertificateOrigin=saved.getString("certificateOrigin");pendingDeviceOrigin=saved.getString("deviceOrigin"); }
         home();
     }
-    @Override public void onSaveInstanceState(Bundle out) { if(capture!=null) out.putString("capture",capture.getName()); super.onSaveInstanceState(out); }
+    @Override public void onSaveInstanceState(Bundle out) { if(capture!=null) out.putString("capture",capture.getName()); if(pendingCertificateOrigin!=null)out.putString("certificateOrigin",pendingCertificateOrigin);if(pendingDeviceOrigin!=null)out.putString("deviceOrigin",pendingDeviceOrigin); super.onSaveInstanceState(out); }
     @Override public void onDestroy() { screenVersion++; io.shutdown(); super.onDestroy(); }
     private void page(String title,String subtitle) {
         screenVersion++; LinearLayout frame=new LinearLayout(this); frame.setOrientation(LinearLayout.VERTICAL); frame.setBackgroundColor(Color.rgb(250,248,244));
@@ -89,6 +91,9 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data); if(result!=RESULT_OK) return;
+        if(request==IMPORT_CA) { importCertificate(data); return; }
+        if(request==EXPORT_DEVICE_REQUEST) { exportDeviceRequest(data); return; }
+        if(request==IMPORT_DEVICE_CERT) { importDeviceCertificate(data); return; }
         if(request==EXPORT) {
             if(data==null||data.getData()==null||editor==null) { message("Export unavailable","Open the draft and try again."); return; }
             try {
@@ -380,7 +385,50 @@ public final class MainActivity extends Activity {
         } catch(Exception e) { message("QR test failed",e.getMessage()); }
     }
 
-    private PhotoApi api() throws Exception { return new PhotoApi(settings.url(),settings.token()); }
+    private PhotoApi api() throws Exception { String url=settings.url(); return new PhotoApi(url,settings.token(),certificates.socketFactory(url,identities.keyManagers(url))); }
+    private void exportDeviceRequest(Intent data) {
+        String origin=pendingDeviceOrigin;pendingDeviceOrigin=null;
+        if(origin==null || data==null || data.getData()==null){message("Request not saved","Choose a destination for the device request.");return;}
+        try {
+            if(!origin.equals(CertificateSupport.origin(settings.url())))throw new IllegalStateException("The server address changed. Start the request again.");
+            byte[] request=DeviceRequest.create(identities.keyPair(origin,false));
+            try(java.io.OutputStream out=getContentResolver().openOutputStream(data.getData())) {if(out==null)throw new java.io.IOException("Cannot write the chosen file.");out.write(request);}
+            message("Request saved","Transfer the request file to the desktop certificate manager. Your private key remains on this phone.");
+        }catch(Exception e){message("Request not saved",e.getMessage());}
+    }
+    private void importDeviceCertificate(Intent data) {
+        final String origin=pendingDeviceOrigin;pendingDeviceOrigin=null;
+        if(origin==null || data==null || data.getData()==null){message("Device certificate unavailable","Choose the approved device certificate from the desktop.");return;}
+        final Uri uri=data.getData();final int version=screenVersion;
+        io.execute(()->{try {
+            byte[] bytes;try(java.io.InputStream in=getContentResolver().openInputStream(uri);java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
+                if(in==null)throw new java.io.IOException("Cannot open the selected file.");byte[] buffer=new byte[4096];int n;while((n=in.read(buffer))!=-1){if(out.size()+n>64*1024)throw new IllegalArgumentException("Device certificate exceeds 64 KiB.");out.write(buffer,0,n);}bytes=out.toByteArray();
+            }
+            if(!origin.equals(CertificateSupport.origin(settings.url())))throw new IllegalStateException("The saved server address changed. Choose the certificate again.");
+            identities.importChain(origin,bytes);
+            runOnUiThread(()->{if(version==screenVersion&&!isDestroyed()){message("Device certificate imported","This certificate belongs to the key on this phone. Use Test saved connection to check that the server has approved it.");serverSettings();}});
+        }catch(Exception e){runOnUiThread(()->{if(version==screenVersion&&!isDestroyed())message("Device certificate not imported",e.getMessage()==null?"Choose the certificate approved for this phone.":e.getMessage());});}});
+    }
+    private void importCertificate(Intent data) {
+        final String origin=pendingCertificateOrigin; pendingCertificateOrigin=null;
+        if(origin==null || data==null || data.getData()==null) {message("Certificate unavailable","Choose a public CA certificate after saving the server address.");return;}
+        final Uri uri=data.getData(); final int version=screenVersion;
+        io.execute(()->{try {
+            byte[] bytes;try(java.io.InputStream in=getContentResolver().openInputStream(uri);java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream()) {
+                if(in==null)throw new java.io.IOException("Cannot open the selected file.");byte[] buffer=new byte[4096];int n;
+                while((n=in.read(buffer))!=-1){if(out.size()+n>64*1024)throw new IllegalArgumentException("Certificate exceeds 64 KiB.");out.write(buffer,0,n);}bytes=out.toByteArray();
+            }
+            java.security.cert.X509Certificate cert=CertificateSupport.parseCa(bytes);String fingerprint=CertificateSupport.fingerprint(cert);boolean replacing=certificates.hasStored(origin);
+            runOnUiThread(()->{if(version!=screenVersion||isDestroyed())return;
+                new AlertDialog.Builder(this).setTitle("Trust this CA certificate?")
+                    .setMessage("Server: "+origin+"\n\nCertificate: "+cert.getSubjectX500Principal().getName()+"\nExpires: "+cert.getNotAfter()+"\n\nSHA-256 fingerprint:\n"+fingerprint+(replacing?"\n\nThis replaces the previously imported CA for this address.":"")+"\n\nCompare this fingerprint with the one shown by the certificate manager before trusting it.")
+                    .setPositiveButton("Trust certificate",(d,w)->{try {
+                        if(!origin.equals(CertificateSupport.origin(settings.url())))throw new IllegalStateException("The saved server address changed. Choose the certificate again.");
+                        certificates.save(origin,cert);toast("Certificate saved for this server address.");serverSettings();
+                    }catch(Exception e){message("Certificate not saved",e.getMessage());}}).setNegativeButton("Cancel",null).show();
+            });
+        }catch(Exception e){runOnUiThread(()->{if(version==screenVersion&&!isDestroyed())message("Certificate not imported",e.getMessage()==null?"Choose a valid public CA certificate.":e.getMessage());});}});
+    }
     private void serverSettings() {
         page("Server setup","Use the HTTPS address and token configured on your photo server.");
         EditText url=field("https://server-name:3847",settings.url()); content.addView(url);
@@ -389,14 +437,40 @@ public final class MainActivity extends Activity {
             try { String t=token.getText().toString(); if(t.isEmpty()) t=settings.token(); settings.save(url.getText().toString().trim(),t); token.setText(""); toast("Server settings saved securely."); }
             catch(Exception e) { message("Settings not saved",e.getMessage()); }
         });
+        try {java.security.cert.X509Certificate ca=certificates.load(settings.url());content.addView(text(ca==null?"Certificate: using built-in trust settings.":"Imported CA for saved address:\n"+CertificateSupport.fingerprint(ca)));}
+        catch(Exception e){content.addView(text(settings.url().isEmpty()?"Save a server address to manage its certificate.":"The saved certificate is unavailable or expired; import a valid CA."));}
+        addButton("Import CA certificate",()->{try {
+            pendingCertificateOrigin=CertificateSupport.origin(settings.url());
+            Intent intent=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+            startActivityForResult(intent,IMPORT_CA);
+        }catch(Exception e){message("Save server address first",e.getMessage());}});
+        addButton("Remove imported certificate",()->{try {
+            final String origin=CertificateSupport.origin(settings.url());
+            new AlertDialog.Builder(this).setTitle("Remove imported certificate?").setMessage("This removes the imported CA for "+origin+". The app will return to its built-in trust settings for this address.")
+                .setPositiveButton("Remove",(d,w)->{try{certificates.remove(origin);toast("Imported certificate removed.");}catch(Exception e){message("Could not remove certificate",e.getMessage());}}).setNegativeButton("Cancel",null).show();
+        }catch(Exception e){message("Save server address first",e.getMessage());}});
+        addButton("Create device request",()->{try {
+            final String origin=CertificateSupport.origin(settings.url());final int version=screenVersion;
+            io.execute(()->{try {String fingerprint=DeviceRequest.publicKeyFingerprint(identities.keyPair(origin,true));runOnUiThread(()->{
+                if(version!=screenVersion||isDestroyed())return;
+                new AlertDialog.Builder(this).setTitle("Register this phone").setMessage("Server: "+origin+"\n\nDevice public-key SHA-256:\n"+fingerprint+"\n\nCompare this fingerprint with the desktop before approving the request. The private key stays on this phone.")
+                    .setPositiveButton("Save request",(d,w)->{pendingDeviceOrigin=origin;Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/pkcs10").putExtra(Intent.EXTRA_TITLE,"gurukripa-device-request.csr");startActivityForResult(intent,EXPORT_DEVICE_REQUEST);}).setNegativeButton("Cancel",null).show();
+            });}catch(Exception e){runOnUiThread(()->{if(version==screenVersion&&!isDestroyed())message("Cannot create device request",e.getMessage());});}});
+        }catch(Exception e){message("Save server address first",e.getMessage());}});
+        addButton("Import device certificate",()->{try {
+            pendingDeviceOrigin=CertificateSupport.origin(settings.url());identities.keyPair(pendingDeviceOrigin,false);
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),IMPORT_DEVICE_CERT);
+        }catch(Exception e){pendingDeviceOrigin=null;message("Create a device request first",e.getMessage());}});
+        try {String origin=CertificateSupport.origin(settings.url());content.addView(text("This phone's public-key SHA-256:\n"+DeviceRequest.publicKeyFingerprint(identities.keyPair(origin,false))));}
+        catch(Exception ignored){content.addView(text("Create a device request to generate this phone's identity."));}
         addButton("Test saved connection",()->{ final int version=screenVersion; io.execute(()->{
             try { api().list("",0); runOnUiThread(()->{if(version==screenVersion) message("Connected","The photo server accepted the connection.");}); }
-            catch(Exception e) { runOnUiThread(()->{if(version==screenVersion) message("Connection failed","Check the HTTPS address, trusted certificate, network and token. "+safeError(e));}); }
+            catch(Exception e) { runOnUiThread(()->{if(version==screenVersion) message("Connection failed","Check the HTTPS address, server CA, approved device certificate, network and token. "+safeError(e));}); }
         }); });
-        content.addView(text("HTTPS certificate verification is required. The token is encrypted with Android Keystore and is not included in app backups."));
+        content.addView(text("Each phone needs its own approved device certificate. The device private key stays in Android Keystore. HTTPS hostname and server-certificate verification remain enabled."));
         addButton("Back",this::home);
     }
-    private String safeError(Exception e) { return e instanceof java.net.SocketTimeoutException?"Connection timed out.":e instanceof java.net.UnknownHostException?"Server address was not found.":e instanceof javax.net.ssl.SSLException?"Certificate could not be verified.":e instanceof IllegalArgumentException?e.getMessage():e instanceof java.io.IOException && e.getMessage()!=null && e.getMessage().startsWith("Server returned HTTP ")?e.getMessage():"Please check the server and try again."; }
+    private String safeError(Exception e) { return e instanceof java.net.SocketTimeoutException?"Connection timed out.":e instanceof java.net.UnknownHostException?"Server address was not found.":e instanceof javax.net.ssl.SSLException?"TLS connection failed. Check the server and device certificates.":e instanceof IllegalArgumentException?e.getMessage():e instanceof IllegalStateException?e.getMessage():e instanceof java.io.IOException && e.getMessage()!=null && e.getMessage().startsWith("Server returned HTTP ")?e.getMessage():"Please check the server and try again."; }
 
     private void upload(boolean raw) {
         try {
@@ -436,7 +510,7 @@ public final class MainActivity extends Activity {
             String serverAddress=settings.url(); if(serverAddress==null || serverAddress.isEmpty())throw new IllegalArgumentException("Configure the server first.");
             String existingServer=state.optString("projectServer","");
             if(!existingServer.isEmpty() && !existingServer.equals(serverAddress))throw new IllegalArgumentException("This draft belongs to a different server. Reopen it from that server to save changes.");
-            client=new PhotoApi(serverAddress,settings.token());
+            client=new PhotoApi(serverAddress,settings.token(),certificates.socketFactory(serverAddress,identities.keyManagers(serverAddress)));
             id=state.optString("projectId","").isEmpty()?UUID.randomUUID().toString():state.optString("projectId");
             String previous=state.optString("projectPending","");
             if(previous.isEmpty()) {

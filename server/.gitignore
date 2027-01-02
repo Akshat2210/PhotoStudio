@@ -1,4 +1,7 @@
 node_modules/
 storage/
 .env
+tls/
+__pycache__/
+*.py[cod]
 *.log

@@ -44,7 +44,7 @@ function numberParam(value, fallback, maximum) {
   return number;
 }
 
-export async function createPhotoApp({ storageDir, token }) {
+export async function createPhotoApp({ storageDir, token, requireDevice = true }) {
   if (typeof token !== 'string' || Buffer.byteLength(token, 'utf8') < 32 || /[^\x21-\x7e]/.test(token)) {
     throw new Error('PHOTO_API_TOKEN must be at least 32 bytes of visible ASCII, with no spaces.');
   }
@@ -90,7 +90,12 @@ export async function createPhotoApp({ storageDir, token }) {
     CREATE UNIQUE INDEX IF NOT EXISTS design_one_default_qr ON design_qr_codes(design_id) WHERE is_default=1;
     CREATE TABLE IF NOT EXISTS legacy_qr_aliases (
       code TEXT NOT NULL, design_id TEXT NOT NULL, PRIMARY KEY(code, design_id)
+    );
+    CREATE TABLE IF NOT EXISTS device_certificates (
+      fingerprint TEXT PRIMARY KEY, public_key_hash TEXT NOT NULL,
+      name TEXT NOT NULL, registered_at TEXT NOT NULL, revoked_at TEXT
     );`);
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS device_active_public_key ON device_certificates(public_key_hash) WHERE revoked_at IS NULL');
   const insert = db.prepare('INSERT INTO photos (id,design_id,created_at,width,height,original_bytes,mime_type,extension) VALUES (?,?,?,?,?,?,?,?)');
   const find = db.prepare('SELECT * FROM photos WHERE id=?');
   const setDesign = db.prepare('UPDATE photos SET design_id=? WHERE id=?');
@@ -134,7 +139,21 @@ export async function createPhotoApp({ storageDir, token }) {
       res.set('WWW-Authenticate', 'Bearer');
       return res.status(401).json({ error: { code: 'UNAUTHORIZED', message: 'A valid API token is required.' } });
     }
+    if (requireDevice) {
+      let peer;
+      try { peer = req.socket.encrypted && req.socket.authorized ? req.socket.getPeerCertificate() : null; } catch { peer = null; }
+      if (!peer?.raw?.length) return res.status(403).json({ error: { code: 'DEVICE_CERTIFICATE_REQUIRED', message: 'A registered device certificate is required.' } });
+      const fingerprint = createHash('sha256').update(peer.raw).digest('hex');
+      const device = db.prepare('SELECT name FROM device_certificates WHERE fingerprint=? AND revoked_at IS NULL').get(fingerprint);
+      if (!device) return res.status(403).json({ error: { code: 'DEVICE_NOT_REGISTERED', message: 'This device certificate is not registered or has been revoked.' } });
+      req.device = { fingerprint, name: device.name };
+      console.log(`Device request: ${device.name} ${req.method}`);
+    }
     next();
+  });
+  app.get('/api/device', (req, res) => {
+    if (!req.device) return res.status(403).json({ error: { code: 'DEVICE_CERTIFICATE_REQUIRED', message: 'A registered device certificate is required.' } });
+    res.json({ device: req.device });
   });
 
   const findCategory = db.prepare('SELECT id, parent_id AS parentId, name FROM categories WHERE id=?');

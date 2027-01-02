@@ -11,6 +11,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLSocketFactory;
 
 final class PhotoApi {
     static final class ApiFailure extends IOException {
@@ -21,16 +22,22 @@ final class PhotoApi {
     private final String base, token;
     interface ConnectionOpener { HttpsURLConnection open(URL url) throws IOException; }
     private final ConnectionOpener opener;
+    private final SSLSocketFactory certificateFactory;
     PhotoApi(String base, String token) {
-        this(base, token, url -> (HttpsURLConnection) url.openConnection());
+        this(base, token, url -> (HttpsURLConnection) url.openConnection(),null);
     }
+    PhotoApi(String base,String token,SSLSocketFactory certificateFactory) {this(base,token,url -> (HttpsURLConnection)url.openConnection(),certificateFactory);}
     PhotoApi(String base, String token, ConnectionOpener opener) {
+        this(base,token,opener,null);
+    }
+    PhotoApi(String base, String token, ConnectionOpener opener, SSLSocketFactory certificateFactory) {
         if (base == null || !base.startsWith("https://") || token == null || token.isEmpty())
             throw new IllegalArgumentException("Configure an HTTPS server and token first.");
-        this.base = base; this.token = token; this.opener = opener;
+        this.base = base; this.token = token; this.opener = opener; this.certificateFactory=certificateFactory;
     }
     private HttpsURLConnection connection(String path, String method) throws IOException {
         HttpsURLConnection c = opener.open(new URL(base + path));
+        if(certificateFactory!=null)c.setSSLSocketFactory(certificateFactory);
         c.setConnectTimeout(10000); c.setReadTimeout(30000); c.setInstanceFollowRedirects(false);
         c.setRequestMethod(method); c.setRequestProperty("Authorization", "Bearer " + token);
         return c;

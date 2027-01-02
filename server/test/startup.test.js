@@ -9,7 +9,7 @@ import path from 'node:path';
 function startWith(environment) {
   return spawnSync(process.execPath, [path.resolve('src/server.js')], {
     encoding: 'utf8', timeout: 5000,
-    env: { ...process.env, PHOTO_ENV_FILE: path.resolve('test/fixtures/empty.env'), PHOTO_TLS_CERT: '', PHOTO_TLS_KEY: '', PHOTO_ALLOW_INSECURE_LAN: '', ...environment },
+    env: { ...process.env, PHOTO_ENV_FILE: path.resolve('test/fixtures/empty.env'), PHOTO_TLS_CERT: '', PHOTO_TLS_KEY: '', PHOTO_CLIENT_CA: '', PHOTO_ALLOW_INSECURE_LAN: '', ...environment },
   });
 }
 
@@ -23,6 +23,11 @@ test('refuses unencrypted network binding without explicit test override', () =>
   const result = startWith({ PHOTO_HOST: '0.0.0.0', PHOTO_API_TOKEN: 'test-token-0123456789-abcdefghijklmnopqrstuvwxyz' });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /LAN access requires TLS/);
+});
+
+test('refuses HTTPS startup without a device CA', () => {
+  const result=startWith({PHOTO_HOST:'127.0.0.1',PHOTO_API_TOKEN:'test-token-0123456789-abcdefghijklmnopqrstuvwxyz',PHOTO_TLS_CERT:'unused.pem',PHOTO_TLS_KEY:'unused-key.pem'});
+  assert.equal(result.status,1);assert.match(result.stderr,/PHOTO_CLIENT_CA/);
 });
 
 test('standalone server starts on localhost and responds', async () => {
@@ -48,6 +53,7 @@ test('standalone server starts on localhost and responds', async () => {
     });
     assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/photos`)).status, 401);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/api/photos`,{headers:{Authorization:'Bearer test-token-0123456789-abcdefghijklmnopqrstuvwxyz'}})).status, 403);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       const finished = new Promise(resolve => child.once('exit', resolve));
